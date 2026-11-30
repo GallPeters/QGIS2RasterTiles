@@ -4,7 +4,11 @@
 
 Runs "Generate XYZ tiles (GeoPackage)" once on the original test project and the
 plugin once with the same settings (defaults.json), then compares tile keys and
-bytes per zoom and reports the timing and the priority of the rendering process.
+bytes per zoom, the whole file structure (schema, GeoPackage tables, SQLite
+settings, tile ids) and reports the timing and the priority of the rendering process.
+
+--visible-from SCALE makes every layer visible only at scales more detailed than
+1:SCALE, so the low zooms draw nothing (as with layers that only draw zoomed in).
 """
 
 from __future__ import annotations
@@ -50,6 +54,27 @@ def tiles(path):
     return rows
 
 
+def structure(path):
+    """Everything in the file except the tile bytes and the last_change time."""
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    d = {}
+    for pr in ("application_id", "user_version", "page_size", "journal_mode", "encoding", "auto_vacuum"):
+        d["pragma " + pr] = con.execute(f"PRAGMA {pr}").fetchone()[0]
+    d["schema"] = sorted(con.execute("SELECT type, name, tbl_name, sql FROM sqlite_master").fetchall(), key=str)
+    for t in ("gpkg_spatial_ref_sys", "gpkg_tile_matrix_set", "gpkg_tile_matrix", "gpkg_extensions",
+              "gpkg_metadata", "gpkg_metadata_reference", "sqlite_sequence"):
+        try:
+            d[t] = sorted(map(tuple, con.execute(f"SELECT * FROM {t}").fetchall()), key=str)
+        except sqlite3.Error as e:
+            d[t] = f"<{e}>"
+    cols = [r[1] for r in con.execute("PRAGMA table_info(gpkg_contents)") if r[1] != "last_change"]
+    d["gpkg_contents"] = con.execute(f"SELECT {', '.join(cols)} FROM gpkg_contents").fetchall()
+    d["last_change format"] = [len(r[0]) for r in con.execute("SELECT last_change FROM gpkg_contents")]
+    d["tile ids"] = con.execute("SELECT MIN(id), MAX(id), COUNT(*) FROM tiles").fetchone()
+    con.close()
+    return d
+
+
 def watch_priority(stop, seen):
     """Record the Windows priority class of running qgis_process.exe (via PowerShell)."""
     while not stop.is_set():
@@ -70,10 +95,19 @@ def main() -> int:
     ap.add_argument("--zmax", type=int, default=17)
     ap.add_argument("--extent", default="34.70,34.90,31.98,32.18", help="xmin,xmax,ymin,ymax in EPSG:4326")
     ap.add_argument("--method", type=int, default=0, help="0 = built-in tool, 1 = parallel workers")
+    ap.add_argument("--visible-from", type=float, default=0, help="layers visible only below this scale")
     a = ap.parse_args()
     shutil.rmtree(a.out, ignore_errors=True)
     project_path = build_test_project(os.path.join(a.out, "src"))
     extent = f"{a.extent} [EPSG:4326]"
+    if a.visible_from:
+        p = QgsProject.instance()
+        p.read(project_path)
+        for lyr in p.mapLayers().values():
+            lyr.setScaleBasedVisibility(True)
+            lyr.setMinimumScale(a.visible_from)
+        p.write(project_path)
+        p.clear()
 
     xyz = find_xyz_gpkg_algorithm()
     defaults = load_defaults(xyz)
@@ -121,11 +155,17 @@ def main() -> int:
         keys_ok &= ka == kb
         print(f"{z:4d} | {len(ka):8d} | {len(kb):6d} | {sum(1 for k in ka & kb if A[k] == B[k]):15d}")
     same = keys_ok and all(A[k] == B[k] for k in A)
+    sa, sb = structure(ref), structure(res["OUTPUT_FILE"])
+    struct_ok = sa == sb
+    for k in sa:
+        if sa[k] != sb[k]:
+            print(f"STRUCTURE DIFFERS: {k}\n   built-in: {sa[k]}\n   plugin:   {sb[k]}")
     print(f"\npriority of qgis_process during the plugin run: {seen}")
     print(f"Timing: built-in {t_builtin:.1f}s, plugin {t_plugin:.1f}s (includes packaging and the project copy)")
-    print("RESULT:", "identical tiles" if same else ("same tile keys, some pixels differ" if keys_ok else "TILE KEYS DIFFER"))
+    print("RESULT:", "identical tiles" if same else ("same tile keys, some pixels differ" if keys_ok else "TILE KEYS DIFFER"),
+          "and identical structure" if struct_ok else "but STRUCTURE DIFFERS")
     project.clear()
-    return 0 if keys_ok else 1
+    return 0 if keys_ok and struct_ok else 1
 
 
 if __name__ == "__main__":

@@ -23,9 +23,7 @@
 5. **Remove unused fields** from the package (`field_analysis.py`).
 6. **Run the built-in tool** on the copy at normal priority, with the `defaults.json` values and the user's extent and zooms:
    - *Built-in tool*: one `qgis_process`.
-   - *Parallel workers* (`parallel.py`): two probe jobs measure the job start-up and the cost of an empty metatile; the plan has full-extent jobs for cheap low zooms and, per zoom, rectangles of the single run's own metatiles where there are features. `verify_plan` proves every metatile is in exactly one job and every job extent selects exactly its tiles; `verify_parts` checks each part after rendering; the merge must find zero duplicates; the result must open in GDAL with every zoom level.
-
-7. **Fill empty zooms** (`merger.fill_empty_zooms`, both methods and the merge tool): every requested zoom without tiles gets one transparent PNG tile (fixed bytes) at the centre of the extent, so GDAL exposes every zoom as an overview. Without it, a file with tiles only at zooms 17-18 makes QGIS read every zoom 17 tile position to compute band statistics while adding the layer. The merge tool replaces a filler tile with a real tile from another input. `check_output` then requires tiles at every zoom.
+   - *Parallel workers* (`parallel.py`): two probe jobs measure the job start-up and the cost of an empty metatile; the plan has full-extent jobs for cheap low zooms and, per zoom, rectangles of the single run's own metatiles where there are features. `verify_plan` proves every metatile is in exactly one job and every job extent selects exactly its tiles; `verify_parts` checks each part after rendering; the merge must find zero duplicates; the result is left in WAL journal mode with a `last_change` without fractions of a second, as the built-in tool writes it, and must open in GDAL with every zoom in its tile matrix.
 
 The built-in tool anchors metatiles at the first tile of the requested range at every zoom, so partitioned jobs cover one zoom each and start on the single run's metatile origins: tiles are identical to one run.
 
@@ -42,10 +40,11 @@ QGIS, on Windows with OSGeo4W:
     cd tests
     python-qgis-dev.bat -m unittest test_qgis_components -v
 
-Plugin vs built-in (tile bytes, timing, priority of the rendering process):
+Plugin vs built-in (tile bytes, file structure, timing, priority of the rendering process; `--visible-from 10000` makes the low zooms empty):
 
     python-qgis-dev.bat tests/integration_compare.py --zmin 12 --zmax 19 --method 0
     python-qgis-dev.bat tests/integration_compare.py --zmin 12 --zmax 19 --method 1
+    python-qgis-dev.bat tests/integration_compare.py --zmin 10 --zmax 16 --method 1 --visible-from 10000
     python-qgis-dev.bat tests/integration_merge.py
 
 ## Release

@@ -12,7 +12,7 @@
 
 QGIS's *Generate XYZ tiles (GeoPackage)* keeps only a few CPU cores busy and renders every metatile, even empty ones.
 QGIS2RasterTiles runs the same tool on a lean local copy of your project, at normal priority, either once or as several parallel workers.
-The tiles are the built-in tool's own output.
+The output is identical to the built-in tool's: the same tiles, tables, tile matrix, extent and SQLite settings.
 
 ## How it works
 
@@ -25,8 +25,6 @@ The tiles are the built-in tool's own output.
    - **Parallel workers:** several processes at once, each on its own part of the map, only where there are features.
      Before rendering, the plan is checked: every metatile is in exactly one job (no overlap, no gap).
      After rendering, each part is checked to hold only its own tiles, the parts are merged with zero duplicates allowed, and the result must open in GDAL with every zoom level.
-6. **Fill empty zooms:** a zoom where nothing is drawn (e.g. layers visible only at large scales) gets one transparent tile.
-   Viewers such as QGIS and ArcGIS Pro only see zoom levels that contain tiles; without coarse levels they read millions of tiles to show the whole area, and QGIS freezes while adding the layer.
 
 ## Requirements
 
