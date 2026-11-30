@@ -148,7 +148,8 @@ class ProjectCopy(unittest.TestCase):
         name = project.fileName()
         write_project_copy(project, copy)
         self.assertEqual(project.fileName(), name)  # the open project is unchanged
-        kept, dropped, renderers = prepare_project_copy(copy, sources, ids)
+        kept, dropped, renderers, _, reach = prepare_project_copy(copy, sources, ids)
+        self.assertEqual(reach, (0.0, 0.0))  # no symbol extent buffer in the test styles
         self.assertEqual(sorted(renderers.values()), ["RuleRenderer", "categorizedSymbol", "singleSymbol"])
         self.assertGreater(dropped, 0)
         project.clear()
@@ -172,6 +173,124 @@ class ProjectCopy(unittest.TestCase):
         con.close()
         self.assertEqual(set(cols) - {"fid", "geom"}, {"cls", "w"})  # unused columns dropped in the package
         tmp.cleanup()
+
+
+class ScaleVisibility(unittest.TestCase):
+    """drawable_scale_ranges on real styles; metatile scales from QgsMapSettings."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # clones keep the files open
+        cls.project = QgsProject()
+        assert cls.project.read(build_test_project(os.path.join(cls.tmp.name, "src")))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.project.clear()
+        cls.tmp.cleanup()
+
+    def layer(self, name):
+        return self.project.mapLayersByName(name)[0]
+
+    def test_unlimited_styles_draw_at_every_scale(self):
+        from src.scale_visibility import ALL, drawable_scale_ranges
+        for name in ("poi", "roads", "parks"):
+            self.assertIn(ALL, drawable_scale_ranges(self.layer(name)), name)
+
+    def test_layer_rule_and_label_ranges(self):
+        from qgis.core import QgsRuleBasedRenderer
+        from src.scale_visibility import drawable_scale_ranges
+        lyr = self.layer("poi").clone()  # rule-based renderer + rule-based labels
+        lyr.setScaleBasedVisibility(True)
+        lyr.setMinimumScale(50000)  # layer visible from 1:50,000 inwards
+        r = drawable_scale_ranges(lyr)
+        self.assertTrue(r and all(lo == 0 and hi == 50000 for lo, hi in r))
+        # every renderer rule limited to 1:10,000 - 1:1,000; labels disabled
+        rules = lyr.renderer().rootRule().children()
+        for rule in rules:
+            rule.setMinimumScale(10000)
+            rule.setMaximumScale(1000)
+        lyr.setLabelsEnabled(False)
+        self.assertEqual(drawable_scale_ranges(lyr), [(1000, 10000)] * len(rules))
+        # a deactivated rule draws nothing; a rule without symbol only through its children
+        for rule in rules:
+            rule.setActive(False)
+        self.assertEqual(drawable_scale_ranges(lyr), [])
+        root = QgsRuleBasedRenderer.Rule(None)
+        # Rule(symbol, maximumScale = zoomed-in limit, minimumScale = zoomed-out limit)
+        parent = QgsRuleBasedRenderer.Rule(None, 0, 20000)
+        parent.appendChild(QgsRuleBasedRenderer.Rule(rules[0].symbol().clone(), 5000, 0))
+        root.appendChild(parent)
+        lyr.setRenderer(QgsRuleBasedRenderer(root))
+        lyr.setScaleBasedVisibility(False)
+        self.assertEqual(drawable_scale_ranges(lyr), [(5000, 20000)])  # child within its parent
+
+    def test_simple_label_range(self):
+        from src.scale_visibility import drawable_scale_ranges
+        lyr = self.layer("parks").clone()
+        lab = lyr.labeling().clone()
+        s = lab.settings()
+        s.scaleVisibility = True
+        s.minimumScale, s.maximumScale = 8000, 0
+        lab.setSettings(s)
+        lyr.setLabeling(lab)
+        lyr.setRenderer(None)
+        self.assertEqual(drawable_scale_ranges(lyr), [(0, 8000)])
+
+    def test_symbol_reach(self):
+        from qgis.core import Qgis, QgsProperty, QgsSymbol
+        from src.scale_visibility import symbol_reach
+        lyr = self.layer("roads").clone()  # categorized: several symbols
+        self.assertEqual(symbol_reach(lyr, 96), (0.0, 0.0))
+        r = lyr.renderer()
+        self.assertGreater(len(r.categories()), 1)
+        for i, cat in enumerate(r.categories()):
+            sym = cat.symbol().clone()
+            sym.setExtentBuffer(10 if i == 0 else 2)
+            sym.setExtentBufferSizeUnit(Qgis.RenderUnit.Millimeters)
+            r.updateCategorySymbol(i, sym)
+        px, units = symbol_reach(lyr, 96)
+        self.assertAlmostEqual(px, 10 * 96 / 25.4)
+        self.assertEqual(units, 0.0)
+        cats = r.categories()  # keep the list: a category's symbol lives in it
+        sym = cats[0].symbol().clone()
+        sym.setExtentBuffer(500)
+        sym.setExtentBufferSizeUnit(Qgis.RenderUnit.MapUnits)
+        r.updateCategorySymbol(0, sym)
+        self.assertEqual(symbol_reach(lyr, 96)[1], 500)
+        cats = r.categories()
+        sym = cats[0].symbol().clone()
+        sym.dataDefinedProperties().setProperty(QgsSymbol.Property.ExtentBuffer, QgsProperty.fromExpression("5"))
+        r.updateCategorySymbol(0, sym)
+        self.assertIsNone(symbol_reach(lyr, 96))  # data-defined: unknown
+
+    def test_metatile_scales_equal_qgis_map_settings(self):
+        from qgis.core import Qgis, QgsCoordinateReferenceSystem, QgsMapSettings, QgsRectangle
+        from qgis.PyQt.QtCore import QSize
+        from src.scale_visibility import metatile_row_scales
+        from src.tile_grid import Rect, TileGrid
+        g = TileGrid.for_target("EPSG:4326", (-180, 180, -90, 90), 2, 1, 256, 256)
+        ext = Rect(34.2, 29.45, 35.95, 33.35)
+        crs = QgsCoordinateReferenceSystem("EPSG:4326")
+        for method in (Qgis.ScaleCalculationMethod.AtEquator, Qgis.ScaleCalculationMethod.HorizontalMiddle):
+            mg = g.metatile_grid(ext, 12, 8)
+            scales = metatile_row_scales(g, mg, crs, 96, method, "EPSG:7030")
+            self.assertEqual(sorted(scales), list(range(mg.meta_rows)))
+            for j in (0, mg.meta_rows - 1):  # any metatile of the row, as the built-in tool sets it up
+                span = mg.tile_span(mg.meta_cols - 1, mg.meta_cols - 1, j, j)
+                b = g.range_bounds(span)
+                s = QgsMapSettings()
+                s.setExtent(QgsRectangle(b.xmin, b.ymin, b.xmax, b.ymax))
+                s.setDestinationCrs(crs)
+                s.setEllipsoid("EPSG:7030")
+                s.setOutputDpi(96)
+                s.setScaleMethod(method)
+                s.setOutputSize(QSize(256 * span.cols, 256 * span.rows))
+                self.assertAlmostEqual(scales[j] / s.scale(), 1.0, places=9)
+            if method == Qgis.ScaleCalculationMethod.AtEquator:
+                self.assertAlmostEqual(min(scales.values()) / max(scales.values()), 1.0, places=9)
+            else:  # depends on the latitude: smaller towards the north
+                self.assertLess(scales[0], scales[mg.meta_rows - 1])
 
 
 class QgisProcessHelpers(unittest.TestCase):

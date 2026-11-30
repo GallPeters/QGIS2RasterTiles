@@ -22,7 +22,10 @@ The output is identical to the built-in tool's: the same tiles, tables, tile mat
 4. **Remove** the layer filters and the fields the styles don't use.
 5. **Run** *Generate XYZ tiles (GeoPackage)* on the copy, at normal priority, with the chosen method:
    - **Built-in tool:** one process.
-   - **Parallel workers:** several processes at once, each on its own part of the map, only where there are features.
+   - **Parallel workers:** several processes at once, each on its own part of the map, only where something can be drawn:
+     where there are features, and only at zooms and scales inside the layers' scale ranges (layer, renderer rules, labels).
+     Scales are computed with the built-in tool's own map settings; a zoom skipped because nothing is visible there still gets a
+     one-tile built-in job that must come back empty.
      Before rendering, the plan is checked: every metatile is in exactly one job (no overlap, no gap).
      After rendering, each part is checked to hold only its own tiles, the parts are merged with zero duplicates allowed, and the result must open in GDAL with every zoom level.
 

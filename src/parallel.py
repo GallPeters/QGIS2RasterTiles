@@ -22,13 +22,14 @@ import os
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .job_runner import Concurrency, JobSpec, run_jobs, run_one
 from .merger import merge_parts
 from .occupancy_scan import scan_layer
 from .partition import (CostModel, Job, Occupancy, PartitionPlan, PlanError, build_plan, choose_split_zoom,
                         parse_extent, verify_parts, verify_plan)
+from .scale_visibility import ALL, Interval, drawable_rows, metatile_row_scales
 from .sysload import available_memory_gb
 from .tile_grid import Rect, TileGrid, TileRange
 
@@ -42,8 +43,14 @@ UNBOUNDED_RENDERERS = {"invertedPolygonRenderer"}  # draw outside their features
 def run_parallel(*, xyz, defaults: Dict[str, Any], crs_authid: str, extent: Rect, zmin: int, zmax: int,
                  make_args: Callable[[Rect, int, int, str], List[str]], sources: Dict[str, str],
                  counts: Dict[str, int], renderers: Dict[str, str], has_non_vector: bool, output: str,
-                 work: str, cpu_percent: int, feedback, info: Callable[[str], None]) -> Dict[str, Any]:
-    """Plan, verify, render in parallel, verify, merge. Returns summary values."""
+                 work: str, cpu_percent: int, feedback, info: Callable[[str], None],
+                 scale_ranges: Optional[List[Interval]] = None, scale_method=None,
+                 ellipsoid: str = "", reach: Optional[Tuple[float, float]] = (0.0, 0.0)) -> Dict[str, Any]:
+    """Plan, verify, render in parallel, verify, merge. Returns summary values.
+
+    ``reach``: (pixels, map units) beyond a metatile from which QGIS still draws a
+    layer's features (largest symbol extent buffer); None = unknown.
+    """
     def value(key):
         return defaults.get(key, xyz.parameterDefinition(key).defaultValue())
 
@@ -61,9 +68,17 @@ def run_parallel(*, xyz, defaults: Dict[str, Any], crs_authid: str, extent: Rect
     # where features are (zooms from split up)
     occ = None
     if skip_empty and split <= zmax:
-        occ = Occupancy(grid, extent, range(split, zmax + 1), metatile, EDGE_MARGIN_PX)
+        # QGIS draws a feature in a metatile only if it intersects the metatile grown by the
+        # symbols' extent buffer; the margin must be at least that wide.
+        margin_px, margin_units = EDGE_MARGIN_PX, 0.0
+        if reach is not None:
+            margin_px, margin_units = max(EDGE_MARGIN_PX, reach[0] + 1), reach[1] * 1.001
+        occ = Occupancy(grid, extent, range(split, zmax + 1), metatile, margin_px, margin_units)
         if has_non_vector or any(renderers.get(lid) in UNBOUNDED_RENDERERS for lid in sources):
             info("   a visible layer draws everywhere (raster, inverted polygons): no empty areas skipped")
+            occ.mark_all()
+        elif reach is None:
+            info("   a symbol has a data-defined extent buffer: no empty areas skipped")
             occ.mark_all()
         else:
             for lid, uri in sources.items():
@@ -72,6 +87,18 @@ def run_parallel(*, xyz, defaults: Dict[str, Any], crs_authid: str, extent: Rect
                     return {}
                 if read != counts[lid]:
                     raise PlanError(f"{uri}: read {read} features, {counts[lid]} packaged")
+
+    # where nothing can be drawn at the metatile's scale (layer, rule and label scale ranges)
+    skip_zooms = set()
+    if skip_empty and scale_ranges is not None and ALL not in scale_ranges:
+        skip_zooms, rows_skipped = _apply_scale_ranges(grid, extent, zmin, zmax, metatile, occ, scale_ranges,
+                                                       crs_authid, float(value("DPI")), scale_method, ellipsoid)
+        if skip_zooms:
+            info(f"   zooms {_format_zooms(skip_zooms)}: no layer is visible at their scale; not rendered")
+        if rows_skipped:
+            info(f"   {rows_skipped} metatiles outside every layer's scale range; not rendered")
+        if feedback.isCanceled():
+            return {}
 
     # measure: job start-up and the cost of an empty metatile (two probe jobs)
     cancel = threading.Event()
@@ -103,12 +130,12 @@ def run_parallel(*, xyz, defaults: Dict[str, Any], crs_authid: str, extent: Rect
     conc = Concurrency(max(1, min(usable // 2, maximum)), maximum, adaptive=True, cpu_target=float(min(95, cpu_percent)),
                        ram_per_job_gb=RAM_PER_JOB_GB)
 
-    plan = build_plan(grid, extent, zmin, zmax, metatile, split, occ, cm, maximum, total_features)
+    plan = build_plan(grid, extent, zmin, zmax, metatile, split, occ, cm, maximum, total_features, skip_zooms)
     if not plan.jobs:  # nothing to draw: one tile still makes a valid, empty GeoPackage
         plan.jobs.append(Job(f"z{one.zoom}_c{one.min_col}_r{one.min_row}", one.zoom, one.zoom,
                              grid.job_extent(one), 1, 0, cm.per_metatile, one))
     else:
-        verify_plan(grid, extent, zmin, zmax, metatile, plan, occ)
+        verify_plan(grid, extent, zmin, zmax, metatile, plan, occ, skip_zooms)
     info(f"   plan: {len(plan.jobs)} jobs, {100 * plan.stats.get('work_saved_share', 0):.0f}% of the map empty "
          f"and skipped; verified: every metatile in exactly one job")
 
@@ -124,8 +151,9 @@ def run_parallel(*, xyz, defaults: Dict[str, Any], crs_authid: str, extent: Rect
          + (f", average CPU {cpu:.0f}%" if cpu is not None else ""))
 
     verify_parts(plan.jobs, outputs)
-    order = [j.job_id for j in plan.jobs if j.tile_range is None] + \
-            [j.job_id for j in plan.jobs if j.tile_range is not None]
+    order = [j.job_id for j in plan.jobs if j.tile_range is None and not j.expect_empty] + \
+            [j.job_id for j in plan.jobs if j.tile_range is not None] + \
+            [j.job_id for j in plan.jobs if j.expect_empty]
 
     def matrix_row(z: int):
         cols, rows = grid.matrix_size(z)
@@ -138,6 +166,41 @@ def run_parallel(*, xyz, defaults: Dict[str, Any], crs_authid: str, extent: Rect
     if rep.ignored_duplicates:
         raise PlanError(f"{rep.ignored_duplicates} tiles were rendered by two jobs")
     return {"jobs": len(plan.jobs), "tiles": rep.total_tiles}
+
+
+def _apply_scale_ranges(grid: TileGrid, extent: Rect, zmin: int, zmax: int, metatile: int,
+                        occ: Optional[Occupancy], ranges: List[Interval], crs_authid: str, dpi: float,
+                        scale_method, ellipsoid: str):
+    """Zooms where nothing can be drawn, and drop occupied metatile rows where nothing can be drawn.
+
+    The scale of every metatile row comes from QgsMapSettings set up like the built-in
+    tool's (see scale_visibility). Returns (zooms to skip, metatiles dropped).
+    """
+    from qgis.core import QgsCoordinateReferenceSystem
+    crs = QgsCoordinateReferenceSystem(crs_authid)
+    skip, dropped = set(), 0
+    for z in range(zmin, zmax + 1):
+        mg = grid.metatile_grid(extent, z, metatile)
+        rows = drawable_rows(metatile_row_scales(grid, mg, crs, dpi, scale_method, ellipsoid), ranges)
+        if not rows:
+            skip.add(z)
+        elif occ is not None and z in occ.zooms and len(rows) < mg.meta_rows:
+            zo = occ.zooms[z]
+            before = zo.occupied_count
+            zo.keep_rows(rows)
+            dropped += max(0, before - zo.occupied_count)
+    return skip, dropped
+
+
+def _format_zooms(zooms) -> str:
+    """{0, 1, 2, 5} -> '0-2, 5'."""
+    runs: List[List[int]] = []
+    for z in sorted(zooms):
+        if runs and z == runs[-1][1] + 1:
+            runs[-1][1] = z
+        else:
+            runs.append([z, z])
+    return ", ".join(f"{a}-{b}" if a != b else f"{a}" for a, b in runs)
 
 
 def _empty_block(occ: Optional[Occupancy], size: int = 16):

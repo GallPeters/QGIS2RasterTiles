@@ -44,12 +44,13 @@ MAX_CELLS_PER_ZOOM = 6_000_000
 class ZoomOccupancy:
     """Occupied metatiles (with feature counts) of the full run at one zoom."""
 
-    def __init__(self, grid: TileGrid, extent: Rect, zoom: int, metatile_size: int, margin_px: float) -> None:
+    def __init__(self, grid: TileGrid, extent: Rect, zoom: int, metatile_size: int, margin_px: float,
+                 margin_units: float = 0.0) -> None:
         self.grid = grid
         self.zoom = zoom
         self.mgrid: MetatileGrid = grid.metatile_grid(extent, zoom, metatile_size)
         px, py = grid.pixel_size(zoom)
-        self.margin = margin_px * max(px, py)
+        self.margin = margin_px * max(px, py) + margin_units
         self.cells: Dict[Cell, int] = {}
         self.all_occupied = False
         self.total_features = 0
@@ -123,6 +124,18 @@ class ZoomOccupancy:
         if idx is not None:
             self._mark(*idx, 0)
 
+    def keep_rows(self, rows: set) -> None:
+        """Forget occupied metatiles in rows where nothing can be drawn (see scale_visibility)."""
+        if self.all_occupied:
+            if len(rows) == self.mgrid.meta_rows:
+                return
+            if len(rows) * self.mgrid.meta_cols > MAX_CELLS_PER_ZOOM:
+                return  # stays fully occupied: renders more than needed, never less
+            self.all_occupied = False
+            self.cells = {(i, j): 0 for j in rows for i in range(self.mgrid.meta_cols)}
+            return
+        self.cells = {c: n for c, n in self.cells.items() if c[1] in rows}
+
     @property
     def occupied_count(self) -> int:
         return self.mgrid.count if self.all_occupied else len(self.cells)
@@ -131,9 +144,10 @@ class ZoomOccupancy:
 class Occupancy:
     """Occupancy of all partitioned zooms (``split_zoom .. zoom_max``)."""
 
-    def __init__(self, grid: TileGrid, extent: Rect, zooms: Iterable[int], metatile_size: int, margin_px: float) -> None:
+    def __init__(self, grid: TileGrid, extent: Rect, zooms: Iterable[int], metatile_size: int, margin_px: float,
+                 margin_units: float = 0.0) -> None:
         self.zooms: Dict[int, ZoomOccupancy] = {
-            z: ZoomOccupancy(grid, extent, z, metatile_size, margin_px) for z in zooms
+            z: ZoomOccupancy(grid, extent, z, metatile_size, margin_px, margin_units) for z in zooms
         }
         self.feature_count = 0
 
@@ -209,6 +223,9 @@ class Job:
     features: int
     workload: float
     tile_range: Optional[TileRange] = None  # None for the full-extent low-zoom job
+    #: a tiny job over zooms where nothing can be drawn: it only writes their tile
+    #: matrix rows (as the built-in tool does) and must produce no tile at all
+    expect_empty: bool = False
 
     def to_dict(self) -> dict:
         d = {
@@ -219,13 +236,15 @@ class Job:
         if self.tile_range:
             r = self.tile_range
             d["tile_range"] = [r.zoom, r.min_col, r.max_col, r.min_row, r.max_row]
+        if self.expect_empty:
+            d["expect_empty"] = True
         return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "Job":
         tr = TileRange(*d["tile_range"]) if d.get("tile_range") else None
         return cls(d["job_id"], d["zoom_min"], d["zoom_max"], Rect(*d["extent"]), d["metatiles"],
-                   d["features"], d["workload"], tr)
+                   d["features"], d["workload"], tr, bool(d.get("expect_empty", False)))
 
 
 @dataclass
@@ -365,17 +384,20 @@ def block_to_job(grid: TileGrid, occ: ZoomOccupancy, block: Block, cm: CostModel
 
 def build_plan(grid: TileGrid, extent: Rect, zoom_min: int, zoom_max: int, metatile_size: int,
                split_zoom: int, occupancy: Optional[Occupancy], cm: CostModel, max_jobs: int,
-               total_features: int) -> PartitionPlan:
+               total_features: int, skip_zooms: Iterable[int] = ()) -> PartitionPlan:
     """Create the job list.
 
     ``occupancy`` covers zooms ``split_zoom..zoom_max``; ``None`` means
     "render everything" (skip_empty_tiles off, or no partitioned zooms).
+    ``skip_zooms``: zooms where nothing can be drawn; each run of consecutive ones
+    gets one tiny ``expect_empty`` job (one tile at its highest zoom) instead.
     """
+    skip = set(skip_zooms)
     split_zoom = max(split_zoom, zoom_min)
     jobs: List[Job] = []
     full_metatiles = {z: grid.metatile_grid(extent, z, metatile_size).count for z in range(zoom_min, zoom_max + 1)}
     zmax_low = min(split_zoom - 1, zoom_max)
-    low_zooms = list(range(zoom_min, zmax_low + 1))
+    low_zooms = [z for z in range(zoom_min, zmax_low + 1) if z not in skip]
     # every low zoom renders all features once over the full extent
     low_cost = {z: cm.cost(full_metatiles[z], total_features) for z in low_zooms}
 
@@ -389,6 +411,8 @@ def build_plan(grid: TileGrid, extent: Rect, zoom_min: int, zoom_max: int, metat
                 zo.total_features = total_features
         # total workload of the occupied area (before splitting) to size the blocks
         for z in range(split_zoom, zoom_max + 1):
+            if z in skip:
+                continue
             zo = occupancy.zooms[z]
             feats = zo.total_features if zo.all_occupied else sum(zo.cells.values())
             hi_load += cm.cost(zo.occupied_count, feats)
@@ -410,6 +434,8 @@ def build_plan(grid: TileGrid, extent: Rect, zoom_min: int, zoom_max: int, metat
             group.clear()
 
     for z in low_zooms:
+        if group and z != group[-1] + 1:
+            flush()  # a full-extent job covers consecutive zooms only
         if low_cost[z] > target and full_metatiles[z] > 1:
             flush()
             zo = ZoomOccupancy(grid, extent, z, metatile_size, 0)
@@ -425,13 +451,19 @@ def build_plan(grid: TileGrid, extent: Rect, zoom_min: int, zoom_max: int, metat
 
     if split_zoom <= zoom_max:
         for z in range(split_zoom, zoom_max + 1):
+            if z in skip:
+                continue
             zo = occupancy.zooms[z]
             for b in partition_zoom(zo, cm, target):
                 jobs.append(block_to_job(grid, zo, b, cm))
 
     jobs.sort(key=lambda j: j.workload, reverse=True)
+    for a, b in _runs(sorted(skip)):
+        r = grid.tile_range(extent, b)
+        one = TileRange(b, r.min_col, r.min_col, r.min_row, r.min_row)
+        jobs.append(Job(f"empty_z{a}-{b}", a, b, grid.job_extent(one), 0, 0, 0.0, None, True))
     total_mt = sum(full_metatiles.values())
-    planned_mt = sum(j.metatiles for j in jobs)
+    planned_mt = sum(j.metatiles for j in jobs if not j.expect_empty)
     hi_total = sum(full_metatiles[z] for z in range(split_zoom, zoom_max + 1)) if split_zoom <= zoom_max else 0
     makespan = schedule_lpt([j.workload + cm.startup for j in jobs], max_jobs)[0]
     stats = {
@@ -445,6 +477,17 @@ def build_plan(grid: TileGrid, extent: Rect, zoom_min: int, zoom_max: int, metat
         "estimated_makespan_s": makespan,
     }
     return PartitionPlan(jobs, split_zoom, stats)
+
+
+def _runs(zooms: List[int]) -> List[Tuple[int, int]]:
+    """[3, 4, 5, 8] -> [(3, 5), (8, 8)]."""
+    out: List[List[int]] = []
+    for z in zooms:
+        if out and z == out[-1][1] + 1:
+            out[-1][1] = z
+        else:
+            out.append([z, z])
+    return [(a, b) for a, b in out]
 
 
 def schedule_lpt(workloads: Sequence[float], workers: int) -> Tuple[float, List[List[int]]]:
@@ -476,11 +519,26 @@ def parse_extent(text: str) -> tuple:
 
 
 def verify_plan(grid: TileGrid, extent: Rect, zmin: int, zmax: int, metatile: int, plan: PartitionPlan,
-                occ: Optional[Occupancy]) -> None:
-    """Raise PlanError unless every metatile of every zoom is rendered by exactly one job."""
+                occ: Optional[Occupancy], skip_zooms: Iterable[int] = ()) -> None:
+    """Raise PlanError unless every metatile of every zoom is rendered by exactly one job.
+
+    Zooms in ``skip_zooms`` (nothing can be drawn) are instead covered by exactly one
+    ``expect_empty`` job and by no other job.
+    """
+    skip = set(skip_zooms)
     for z in range(zmin, zmax + 1):
         mg = grid.metatile_grid(extent, z, metatile)
-        groups = [j for j in plan.jobs if j.tile_range is None and j.zoom_min <= z <= j.zoom_max]
+        empties = [j for j in plan.jobs if j.expect_empty and j.zoom_min <= z <= j.zoom_max]
+        others = [j for j in plan.jobs if not j.expect_empty and j.zoom_min <= z <= j.zoom_max]
+        if z in skip:
+            if len(empties) != 1 or others:
+                raise PlanError(f"zoom {z}: skipped, but covered by {len(empties)} empty and "
+                                f"{len(others)} other job(s)")
+            continue
+        if empties:
+            raise PlanError(f"zoom {z}: has an empty-check job but is not skipped")
+        groups = [j for j in plan.jobs
+                  if j.tile_range is None and not j.expect_empty and j.zoom_min <= z <= j.zoom_max]
         blocks = [j for j in plan.jobs if j.tile_range is not None and j.zoom_min == z]
         if len(groups) > 1 or (groups and blocks):
             raise PlanError(f"zoom {z}: rendered by more than one job")
@@ -520,6 +578,9 @@ def verify_parts(jobs: List[Job], outputs: Dict[str, str]) -> None:
                                "FROM tiles GROUP BY zoom_level").fetchall()
         finally:
             con.close()
+        if j.expect_empty and rows:
+            raise PlanError(f"part {j.job_id}: tiles at zooms where no layer should be visible "
+                            f"({[r[0] for r in rows]}): the scale check was wrong")
         for z, c0, c1, r0, r1 in rows:
             if not j.zoom_min <= z <= j.zoom_max:
                 raise PlanError(f"part {j.job_id} contains zoom {z}")

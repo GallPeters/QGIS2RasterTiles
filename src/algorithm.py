@@ -46,6 +46,7 @@ from .builtin_alg import ConfigError, as_argument, find_xyz_gpkg_algorithm, load
 from .field_analysis import analyze_layer_fields
 from .job_runner import JobsCanceled
 from .parallel import check_output, run_parallel
+from .scale_visibility import drawable_scale_ranges, symbol_reach
 from .tile_grid import Rect
 
 OUTPUT_NAME = "tiles.gpkg"
@@ -145,6 +146,7 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
         self.non_vector = len(self.visible_ids) != len(self.vector_ids)
         self.out_dir = self.parameterAsString(parameters, self.OUTPUT_DIR, context)
         self.ellipsoid = project.ellipsoid()
+        self.scale_method = project.scaleMethod()
         self.prefix = QgsApplication.prefixPath()
         self.settings_dir = QgsApplication.qgisSettingsDirPath()
 
@@ -182,7 +184,9 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
         steps.setCurrentStep(1)
         feedback.pushInfo("2/4 Project copied")
         steps.setCurrentStep(2)
-        kept, dropped, renderers = prepare_project_copy(self.project_copy, sources, self.visible_ids)
+        dpi = float(self.defaults.get("DPI", self.xyz.parameterDefinition("DPI").defaultValue()))
+        kept, dropped, renderers, scale_ranges, reach = prepare_project_copy(self.project_copy, sources,
+                                                                             self.visible_ids, dpi)
         feedback.pushInfo(f"3/4 Project copy uses the GeoPackage; filters removed; "
                           f"{dropped} unused field(s) removed, {kept} kept")
 
@@ -213,7 +217,9 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
                              extent=self.extent_rect, zmin=self.zoom_min, zmax=self.zoom_max, make_args=make_args,
                              sources=sources, counts=counts, renderers=renderers, has_non_vector=self.non_vector,
                              output=output, work=self.temp, cpu_percent=self.cpu_percent, feedback=steps,
-                             info=feedback.pushInfo)
+                             info=feedback.pushInfo, scale_ranges=scale_ranges, scale_method=self.scale_method,
+                             ellipsoid=self.ellipsoid if self.ellipsoid.upper() != "NONE" else "",
+                             reach=reach)
         except (RuntimeError, JobsCanceled) as e:
             if feedback.isCanceled():
                 return {}
@@ -264,11 +270,13 @@ def check_feature_counts(project: QgsProject, sources: Dict[str, str]) -> tuple:
     return total, counts
 
 
-def prepare_project_copy(path: str, sources: Dict[str, str], visible_ids: List[str]) -> tuple:
+def prepare_project_copy(path: str, sources: Dict[str, str], visible_ids: List[str], dpi: float = 96.0) -> tuple:
     """Steps 3-5 on the saved copy: GeoPackage sources, no filters, only used fields.
 
     The copy is read without resolving its original data sources, so the original
-    data is not opened again. Returns (fields kept, fields removed, {layer id: renderer type}).
+    data is not opened again. Returns (fields kept, fields removed, {layer id: renderer type},
+    scale ranges in which any visible layer may draw, (pixels, map units) beyond a metatile from
+    which QGIS still draws features or None if unknown; see scale_visibility).
     """
     p = QgsProject()
     kept = dropped = 0
@@ -301,9 +309,15 @@ def prepare_project_copy(path: str, sources: Dict[str, str], visible_ids: List[s
             dropped += len(unused)
             kept += fields.count() - len(unused)
             renderers[lid] = lyr.renderer().type() if lyr.renderer() else ""
+        scale_ranges = [r for lid in visible_ids if p.mapLayer(lid) is not None
+                        for r in drawable_scale_ranges(p.mapLayer(lid))]
+        reach = (0.0, 0.0)
+        for lid in visible_ids:
+            r = symbol_reach(p.mapLayer(lid), dpi) if p.mapLayer(lid) is not None else (0.0, 0.0)
+            reach = None if r is None or reach is None else (max(reach[0], r[0]), max(reach[1], r[1]))
         p.setFilePathStorage(Qgis.FilePathType.Absolute)
         if not p.write(path):
             raise QgsProcessingException(f"Cannot save the project copy: {p.error()}")
     finally:
         p.clear()
-    return kept, dropped, renderers
+    return kept, dropped, renderers, scale_ranges, reach

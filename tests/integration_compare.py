@@ -9,6 +9,8 @@ settings, tile ids) and reports the timing and the priority of the rendering pro
 
 --visible-from SCALE makes every layer visible only at scales more detailed than
 1:SCALE, so the low zooms draw nothing (as with layers that only draw zoomed in).
+--rules-visible-from SCALE does the same with the scale ranges of the renderer rules
+and label rules (rule-based layers) and of the labels and the layer (the others).
 """
 
 from __future__ import annotations
@@ -96,16 +98,35 @@ def main() -> int:
     ap.add_argument("--extent", default="34.70,34.90,31.98,32.18", help="xmin,xmax,ymin,ymax in EPSG:4326")
     ap.add_argument("--method", type=int, default=0, help="0 = built-in tool, 1 = parallel workers")
     ap.add_argument("--visible-from", type=float, default=0, help="layers visible only below this scale")
+    ap.add_argument("--rules-visible-from", type=float, default=0, help="rules/labels visible only below this scale")
     a = ap.parse_args()
     shutil.rmtree(a.out, ignore_errors=True)
     project_path = build_test_project(os.path.join(a.out, "src"))
     extent = f"{a.extent} [EPSG:4326]"
-    if a.visible_from:
+    if a.visible_from or a.rules_visible_from:
         p = QgsProject.instance()
         p.read(project_path)
         for lyr in p.mapLayers().values():
-            lyr.setScaleBasedVisibility(True)
-            lyr.setMinimumScale(a.visible_from)
+            if a.visible_from:
+                lyr.setScaleBasedVisibility(True)
+                lyr.setMinimumScale(a.visible_from)
+                continue
+            r = lyr.renderer()
+            if r is not None and r.type() == "RuleRenderer":
+                for rule in r.rootRule().children():
+                    rule.setMinimumScale(a.rules_visible_from)
+            else:
+                lyr.setScaleBasedVisibility(True)
+                lyr.setMinimumScale(a.rules_visible_from)
+            lab = lyr.labeling()
+            if lab is not None and lab.type() == "rule-based":
+                for rule in lab.rootRule().children():
+                    rule.setMinimumScale(a.rules_visible_from)
+            elif lab is not None and lab.type() == "simple":
+                st = lab.settings()
+                st.scaleVisibility = True
+                st.minimumScale = a.rules_visible_from
+                lab.setSettings(st)
         p.write(project_path)
         p.clear()
 

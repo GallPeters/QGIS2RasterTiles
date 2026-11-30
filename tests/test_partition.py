@@ -260,6 +260,75 @@ class PartitionTest(unittest.TestCase):
             n = sum(j.tile_range.count for j in hi if j.zoom_min == z)
             self.assertEqual(n, full.count)
 
+    def test_skipped_zooms_get_one_empty_job_per_run(self):
+        from src.partition import verify_plan
+        occ = Occupancy(self.g, EXTENT, range(14, 18), 8, 100)
+        self._points(occ, 500)
+        skip = {8, 9, 10, 12, 15}
+        plan = build_plan(self.g, EXTENT, 8, 17, 8, 14, occ, self.cm, max_jobs=4, total_features=500, skip_zooms=skip)
+        empty = sorted((j.zoom_min, j.zoom_max) for j in plan.jobs if j.expect_empty)
+        self.assertEqual(empty, [(8, 10), (12, 12), (15, 15)])
+        for j in plan.jobs:
+            if j.expect_empty:  # one tile at its highest zoom, inside the extent
+                r = self.g.tile_range(j.extent, j.zoom_max)
+                self.assertEqual(r.count, 1)
+                self.assertTrue(EXTENT.intersects(j.extent))
+            else:
+                self.assertFalse(any(j.zoom_min <= z <= j.zoom_max for z in skip), j.job_id)
+                if j.tile_range is None:  # full-extent jobs: consecutive, not skipped zooms
+                    self.assertTrue(set(range(j.zoom_min, j.zoom_max + 1)).isdisjoint(skip))
+        verify_plan(self.g, EXTENT, 8, 17, 8, plan, occ, skip)
+
+    def test_verify_plan_rejects_wrong_skipping(self):
+        import dataclasses
+        from src.partition import PartitionPlan, PlanError, verify_plan
+        plan = build_plan(self.g, EXTENT, 10, 12, 8, 13, None, self.cm, max_jobs=4, total_features=10,
+                          skip_zooms={11})
+        with self.assertRaisesRegex(PlanError, "not skipped"):  # empty-check job for a zoom that must render
+            verify_plan(self.g, EXTENT, 10, 12, 8, plan, None, set())
+        no_empty = PartitionPlan([j for j in plan.jobs if not j.expect_empty], plan.split_zoom)
+        with self.assertRaisesRegex(PlanError, "skipped, but covered by 0 empty"):
+            verify_plan(self.g, EXTENT, 10, 12, 8, no_empty, None, {11})
+        normal = [j for j in plan.jobs if not j.expect_empty][0]
+        renders_skipped = dataclasses.replace(normal, job_id="x", zoom_min=11, zoom_max=11)
+        with self.assertRaisesRegex(PlanError, "skipped, but covered by 1 empty and 1 other"):
+            verify_plan(self.g, EXTENT, 10, 12, 8, PartitionPlan([renders_skipped] + plan.jobs, 13), None, {11})
+
+    def test_keep_rows(self):
+        occ = Occupancy(self.g, EXTENT, [16], 8, 0)
+        self._points(occ, 300)
+        zo = occ.zooms[16]
+        rows = {j for _, j in zo.cells}
+        keep = set(sorted(rows)[: len(rows) // 2])
+        zo.keep_rows(keep)
+        self.assertTrue(zo.cells and all(j in keep for _, j in zo.cells))
+        full = ZoomOccupancy(self.g, EXTENT, 15, 8, 0)
+        full.mark_all()
+        full.keep_rows({0, 2})
+        self.assertFalse(full.all_occupied)
+        self.assertEqual(set(full.cells), {(i, j) for j in (0, 2) for i in range(full.mgrid.meta_cols)})
+        every = ZoomOccupancy(self.g, EXTENT, 15, 8, 0)
+        every.mark_all()
+        every.keep_rows(set(range(every.mgrid.meta_rows)))
+        self.assertTrue(every.all_occupied)
+
+    def test_verify_parts_empty_job_must_be_empty(self):
+        import sqlite3
+        import tempfile
+        from src.partition import Job, PlanError, verify_parts
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "e.gpkg")
+            con = sqlite3.connect(path)
+            con.execute("CREATE TABLE tiles (zoom_level INT, tile_column INT, tile_row INT, tile_data BLOB)")
+            con.commit()
+            job = Job("e", 3, 5, EXTENT, 0, 0, 0.0, None, True)
+            verify_parts([job], {"e": path})
+            con.execute("INSERT INTO tiles VALUES (4, 1, 1, x'00')")
+            con.commit()
+            con.close()
+            with self.assertRaisesRegex(PlanError, "scale check was wrong"):
+                verify_parts([job], {"e": path})
+
     def test_lpt(self):
         makespan, assign = schedule_lpt([7, 5, 4, 3, 3, 2], 2)
         self.assertEqual(makespan, 12)
