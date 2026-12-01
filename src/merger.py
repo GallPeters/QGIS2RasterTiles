@@ -120,7 +120,7 @@ def merge_parts(parts: Sequence[str], output: str, full_extent: Tuple[float, flo
                 zoom_min: int, zoom_max: int, matrix_row: Callable[[int], MatrixRow],
                 vacuum: bool = False, progress: Optional[Callable[[float], None]] = None,
                 expect_duplicates: bool = False,
-                is_canceled: Optional[Callable[[], bool]] = None) -> MergeReport:
+                is_canceled: Optional[Callable[[], bool]] = None, check_integrity: bool = False) -> MergeReport:
     """Merge ``parts`` into ``output``.
 
     :param parts: part GeoPackages; the first one becomes the base.
@@ -211,7 +211,10 @@ def merge_parts(parts: Sequence[str], output: str, full_extent: Tuple[float, flo
                     (xmin, ymin, xmax, ymax, table))
         con.execute("COMMIT")
 
-        integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
+        # PRAGMA integrity_check reads every page: tens of minutes on a file of tens of GB. Off by
+        # default; tile counts per zoom are checked against the parts below.
+        integrity = con.execute("PRAGMA integrity_check").fetchone()[0] if check_integrity else "not checked"
+
         per_zoom = {z: c for z, c in con.execute(
             f"SELECT zoom_level, COUNT(*) FROM {_qi(table)} GROUP BY zoom_level ORDER BY zoom_level")}
         if vacuum:
@@ -220,7 +223,7 @@ def merge_parts(parts: Sequence[str], output: str, full_extent: Tuple[float, flo
     finally:
         con.close()
 
-    if integrity != "ok":
+    if check_integrity and integrity != "ok":
         raise MergeError(f"PRAGMA integrity_check failed on {output}: {integrity}")
     report = MergeReport(output, table, per_zoom, expected, ignored, integrity)
     if ignored == 0:

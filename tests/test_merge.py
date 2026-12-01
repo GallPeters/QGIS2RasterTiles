@@ -64,7 +64,7 @@ class MergeTest(unittest.TestCase):
         make_part(self.p("b.gpkg"), [(12, 8, 8), (13, 16, 16)], [12, 13])
         out = self.p("out.gpkg")
         rep = merge_parts([self.p("low.gpkg"), self.p("a.gpkg"), self.p("b.gpkg")], out,
-                          (34.0, 31.0, 35.0, 32.0), 10, 14, matrix_row)
+                          (34.0, 31.0, 35.0, 32.0), 10, 14, matrix_row, check_integrity=True)
         self.assertEqual(rep.tiles_per_zoom, {10: 1, 11: 2, 12: 3, 13: 1})
         self.assertEqual(rep.integrity, "ok")
         con = sqlite3.connect(out)

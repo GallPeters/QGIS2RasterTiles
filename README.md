@@ -46,7 +46,7 @@ Processing Toolbox → **QGIS2RasterTiles**
 | CPU usage limit (%) | share of the CPU cores to use |
 | Tile generation method | *Built-in tool* (one process) or *Parallel workers* (faster, especially for sparse data) |
 | Metatile size | tiles rendered together (default 8). Larger, e.g. 16, is faster where the whole map has features; 8 or less skips more where features are scattered. Don't merge outputs made with different sizes. |
-| Output directory | gets `tiles.gpkg` |
+| Output directory | every run creates `tiles_<date>_<time>/` with `tiles.gpkg` and `log.txt` (parameters, settings, duration of each step) |
 
 **Merge XYZ tiles (GPKG)** merges tile GeoPackages into one, e.g. a zooms 0–18 result and a zoom 19 result.
 The inputs must share the same tile matrix; a tile present in several inputs is taken from the first one.

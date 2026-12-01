@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .job_runner import Concurrency, JobSpec, run_jobs, run_one
 from .merger import merge_parts
+from .run_log import fmt_duration
 from .occupancy_scan import scan_layer
 from .partition import (CostModel, Job, Occupancy, PartitionPlan, PlanError, build_plan, choose_split_zoom,
                         parse_extent, verify_parts, verify_plan)
@@ -147,7 +148,7 @@ def run_parallel(*, xyz, defaults: Dict[str, Any], crs_authid: str, extent: Rect
     t0 = time.monotonic()
     run_jobs(specs, conc, logs, feedback.isCanceled, lambda f: feedback.setProgress(95 * f), stats=stats)
     cpu = stats.get("avg_cpu")
-    info(f"   rendered in {time.monotonic() - t0:.0f}s with up to {stats.get('peak_processes')} processes"
+    info(f"   rendered in {fmt_duration(time.monotonic() - t0)} with up to {stats.get('peak_processes')} processes"
          + (f", average CPU {cpu:.0f}%" if cpu is not None else ""))
 
     verify_parts(plan.jobs, outputs)
@@ -160,11 +161,14 @@ def run_parallel(*, xyz, defaults: Dict[str, Any], crs_authid: str, extent: Rect
         px, py = grid.pixel_size(z)
         return cols, rows, grid.tile_width_px, grid.tile_height_px, px, py
 
+    info(f"   merging {len(order)} parts into one GeoPackage...")
+    t_merge = time.monotonic()
     rep = merge_parts([outputs[i] for i in order], output, (extent.xmin, extent.ymin, extent.xmax, extent.ymax),
                       zmin, zmax, matrix_row, progress=lambda f: feedback.setProgress(95 + 5 * f),
                       is_canceled=feedback.isCanceled)
     if rep.ignored_duplicates:
         raise PlanError(f"{rep.ignored_duplicates} tiles were rendered by two jobs")
+    info(f"   merged: {rep.total_tiles} tiles, no tile in two parts ({fmt_duration(time.monotonic() - t_merge)})")
     return {"jobs": len(plan.jobs), "tiles": rep.total_tiles}
 
 

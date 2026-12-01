@@ -18,7 +18,9 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import time
 import uuid
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from qgis.core import (
@@ -27,6 +29,7 @@ from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsProcessingAlgorithm,
     QgsProcessingException,
+    QgsProcessingFeedback,
     QgsProcessingMultiStepFeedback,
     QgsProcessingOutputFile,
     QgsProcessingOutputNumber,
@@ -47,9 +50,22 @@ from .field_analysis import analyze_layer_fields
 from .job_runner import JobsCanceled
 from .parallel import check_output, run_parallel
 from .scale_visibility import drawable_scale_ranges, symbol_reach
+from .run_log import RunLog, fmt_duration
 from .tile_grid import Rect
 
 OUTPUT_NAME = "tiles.gpkg"
+LOG_NAME = "log.txt"
+
+
+def plugin_version() -> str:
+    meta = Path(__file__).resolve().parent.parent / "metadata.txt"
+    try:
+        for line in meta.read_text(encoding="utf-8").splitlines():
+            if line.startswith("version="):
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return "?"
 
 
 class XyzTilesAlgorithm(QgsProcessingAlgorithm):
@@ -88,8 +104,9 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
             "Metatile size: tiles rendered together as one image. Larger (e.g. 16) is faster where the whole "
             "map has features; 8 or smaller skips more where features are scattered. Tiles near metatile edges "
             "depend on it, so do not merge outputs made with different sizes.\n\n"
-            "Fixed tile settings are in defaults.json in the plugin folder. The result is "
-            f"'{OUTPUT_NAME}' in the output directory.")
+            "Fixed tile settings are in defaults.json in the plugin folder. Every run writes a new folder "
+            f"'tiles_<date>_<time>' in the output directory with '{OUTPUT_NAME}' and '{LOG_NAME}' (the "
+            "parameters, the settings and how long each step took).")
 
     def initAlgorithm(self, config: Optional[Dict[str, Any]] = None) -> None:  # noqa: N802
         self.addParameter(QgsProcessingParameterExtent(self.EXTENT, self.tr("Extent")))
@@ -165,7 +182,12 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
         self.temp = os.path.join(QgsProcessingUtils.tempFolder(context), f"qgis2rastertiles_{uuid.uuid4().hex[:8]}")
         os.makedirs(self.temp)
         self.project_copy = os.path.join(self.temp, "project.qgz")
-        write_project_copy(project, self.project_copy)  # step 2 (needs the live project)
+        self.project_path = project.fileName()
+        self.layer_names = [project.mapLayer(i).name() + ("" if i in self.vector_ids else " (not vector: original source)")
+                            for i in self.visible_ids]
+        t = time.monotonic()
+        write_project_copy(project, self.project_copy)  # step 1 (needs the live project)
+        self.copy_seconds = time.monotonic() - t
         return True
 
     # -- worker thread ----------------------------------------------------------------
@@ -173,39 +195,81 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
         import processing
 
         steps = QgsProcessingMultiStepFeedback(4, feedback)
-        package = os.path.join(self.temp, "data.gpkg")
+        run_dir = os.path.join(self.out_dir, "tiles_" + time.strftime("%Y%m%d_%H%M%S"))
+        os.makedirs(run_dir, exist_ok=True)
+        output = os.path.join(run_dir, OUTPUT_NAME)
+        log = RunLog(feedback, os.path.join(run_dir, LOG_NAME))
+        self._write_header(log, run_dir)
+        try:
+            result = self._run(processing, context, feedback, steps, log, output)
+        except Exception as e:
+            log.line(f"FAILED after {log.elapsed()}: {e}")
+            raise
+        if not result:
+            log.line(f"Canceled after {log.elapsed()}")
+            return {}
+        log.line(f"Finished in {log.elapsed()}: {result[self.TILE_COUNT]} tiles -> {output}")
+        return result
 
-        # 1. Package Layers
-        steps.setCurrentStep(0)
-        feedback.pushInfo(f"1/4 Package Layers: {len(self.vector_ids)} layer(s) -> {self.crs.authid()}")
+    def _write_header(self, log: RunLog, run_dir: str) -> None:
+        log.file_only(f"QGIS2RasterTiles {plugin_version()} - {self.displayName()}")
+        log.file_only(f"QGIS {Qgis.version()}")
+        log.file_only("Started " + time.strftime("%Y-%m-%d %H:%M:%S"))
+        log.file_only(f"Project: {self.project_path or '(not saved)'}")
+        log.file_only(f"Output folder: {run_dir}")
+        log.file_only("")
+        log.file_only("Parameters")
+        log.file_only(f"  Extent: {self.extent}")
+        log.file_only(f"  Zooms: {self.zoom_min}-{self.zoom_max}")
+        log.file_only(f"  CPU usage limit: {self.cpu_percent}%")
+        log.file_only(f"  Tile generation method: {self.METHODS[self.method]}")
+        log.file_only(f"  Metatile size: {self.defaults['METATILESIZE']}")
+        log.file_only("Built-in tool settings (defaults.json)")
+        for k, v in self.defaults.items():
+            if k == "METATILESIZE":
+                continue
+            d = self.xyz.parameterDefinition(k)
+            if isinstance(d, QgsProcessingParameterEnum) and isinstance(v, int) and 0 <= v < len(d.options()):
+                v = d.options()[v]
+            log.file_only(f"  {k}: {v}")
+        log.file_only("Visible layers (top to bottom): " + ", ".join(self.layer_names))
+        log.file_only("")
+        log.line("[1/4] Copying the project...")
+        log.line(f"[1/4] Project copied ({fmt_duration(self.copy_seconds)})")
+
+    def _run(self, processing, context, feedback, steps, log: RunLog, output: str) -> Dict[str, Any]:
+        # 2. Package Layers (its own messages, e.g. the list of packaged layers, are not shown)
+        steps.setCurrentStep(1)
+        package = os.path.join(self.temp, "data.gpkg")
+        log.start(f"[2/4] Starting Package Layers: {len(self.vector_ids)} layer(s) -> {self.crs.authid()}...")
+        quiet = QgsProcessingFeedback()
+        steps.canceled.connect(quiet.cancel)
+        quiet.progressChanged.connect(steps.setProgress)
         res = processing.run("native:package", {
             "LAYERS": self.vector_ids, "OUTPUT": package, "OVERWRITE": True, "SAVE_STYLES": True,
             "SAVE_METADATA": False, "SELECTED_FEATURES_ONLY": False, "EXPORT_RELATED_LAYERS": False,
-            "CRS": self.crs}, context=context, feedback=steps, is_child_algorithm=True)
+            "CRS": self.crs}, context=context, feedback=quiet, is_child_algorithm=True)
+        if steps.isCanceled():
+            return {}
         uris = res["OUTPUT_LAYERS"]
         if len(uris) != len(self.vector_ids) or len(set(uris)) != len(uris):
             raise QgsProcessingException("Package Layers did not return one table per layer "
                                          "(do two layers have the same name?)")
         sources = dict(zip(self.vector_ids, uris))
         total, counts = check_feature_counts(context.project(), sources)
-        feedback.pushInfo(f"   packaged {total} features, none lost")
-        if steps.isCanceled():
-            return {}
+        log.done(f"[2/4] Packaged {len(uris)} layer(s), {total} features, none lost")
 
-        # 2. (project copied in prepareAlgorithm)  3.-5. edit the copy
-        steps.setCurrentStep(1)
-        feedback.pushInfo("2/4 Project copied")
+        # 3. Point the copy at the package, remove filters and unused fields
         steps.setCurrentStep(2)
+        log.start("[3/4] Preparing the project copy...")
         dpi = float(self.defaults.get("DPI", self.xyz.parameterDefinition("DPI").defaultValue()))
         kept, dropped, renderers, scale_ranges, reach = prepare_project_copy(self.project_copy, sources,
                                                                              self.visible_ids, dpi)
-        feedback.pushInfo(f"3/4 Project copy uses the GeoPackage; filters removed; "
-                          f"{dropped} unused field(s) removed, {kept} kept")
+        log.done(f"[3/4] Project copy uses the package; filters removed; {dropped} unused field(s) removed, "
+                 f"{kept} kept")
 
-        # 6. Generate XYZ tiles (GeoPackage): one process or parallel workers, normal priority
+        # 4. Generate XYZ tiles (GeoPackage): one process or parallel workers, normal priority
         steps.setCurrentStep(3)
-        os.makedirs(self.out_dir, exist_ok=True)
-        output = os.path.join(self.out_dir, OUTPUT_NAME)
         base = [qgis_process.find_qgis_process(self.prefix)] + qgis_process.profile_arguments(self.settings_dir)
         base += ["run", self.xyz.id(), f"--PROJECT_PATH={self.project_copy}"]
         if self.ellipsoid and self.ellipsoid.upper() != "NONE":
@@ -216,26 +280,26 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
             ext = f"{rect.xmin!r},{rect.xmax!r},{rect.ymin!r},{rect.ymax!r} [{self.crs.authid()}]"
             return base + [f"--EXTENT={ext}", f"--ZOOM_MIN={zmin}", f"--ZOOM_MAX={zmax}", f"--OUTPUT_FILE={out}"] + fixed
 
+        how = "one process" if self.method == 0 else "parallel workers"
+        log.start(f"[4/4] Starting {self.xyz.displayName()}: zooms {self.zoom_min}-{self.zoom_max}, {how}...")
         try:
             if self.method == 0:
-                feedback.pushInfo(f"4/4 {self.xyz.displayName()}: zooms {self.zoom_min}-{self.zoom_max}, "
-                                  f"one process, normal priority")
                 qgis_process.run(make_args(self.extent_rect, self.zoom_min, self.zoom_max, output),
                                  os.path.join(self.temp, "qgis_process.log"), steps, self.cpu_percent)
             else:
-                feedback.pushInfo(f"4/4 {self.xyz.displayName()}: zooms {self.zoom_min}-{self.zoom_max}, "
-                                  f"parallel workers, normal priority")
                 run_parallel(xyz=self.xyz, defaults=self.defaults, crs_authid=self.crs.authid(),
                              extent=self.extent_rect, zmin=self.zoom_min, zmax=self.zoom_max, make_args=make_args,
                              sources=sources, counts=counts, renderers=renderers, has_non_vector=self.non_vector,
                              output=output, work=self.temp, cpu_percent=self.cpu_percent, feedback=steps,
-                             info=feedback.pushInfo, scale_ranges=scale_ranges, scale_method=self.scale_method,
+                             info=log.line, scale_ranges=scale_ranges, scale_method=self.scale_method,
                              ellipsoid=self.ellipsoid if self.ellipsoid.upper() != "NONE" else "",
                              reach=reach)
         except (RuntimeError, JobsCanceled) as e:
             if feedback.isCanceled():
                 return {}
             raise QgsProcessingException(str(e)) from e
+        if feedback.isCanceled():
+            return {}
         try:
             check_output(output, self.zoom_min, self.zoom_max)
         except (RuntimeError, sqlite3.Error) as e:
@@ -243,8 +307,8 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
         con = sqlite3.connect(output)
         tiles = con.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
         con.close()
+        log.done(f"[4/4] Generated {tiles} tiles; checked: the GeoPackage opens in GDAL")
         shutil.rmtree(self.temp, ignore_errors=True)
-        feedback.pushInfo(f"Done: {tiles} tiles -> {output}")
         return {self.OUTPUT_FILE: output, self.TILE_COUNT: tiles}
 
 

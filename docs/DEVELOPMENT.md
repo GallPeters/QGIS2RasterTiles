@@ -11,6 +11,7 @@
 | `src/builtin_alg.py` | finds `native:tilesxyzgpkg`, reads and checks `defaults.json` |
 | `src/qgis_process.py` | runs `qgis_process` at normal priority (progress, cancel, CPU limit) |
 | `src/parallel.py`, `src/partition.py`, `src/tile_grid.py`, `src/occupancy_scan.py`, `src/job_runner.py`, `src/sysload.py` | the *Parallel workers* method: occupancy, plan, verification, adaptive process pool |
+| `src/run_log.py` | log panel messages and `log.txt` |
 | `src/scale_visibility.py` | scale ranges of the styles, metatile scales from `QgsMapSettings`, symbol extent buffers |
 | `tests/` | QGIS and plain-Python tests, integration comparisons |
 | `tools/build_release.py` | builds `releases/QGIS2RasterTiles-<version>.zip` |
