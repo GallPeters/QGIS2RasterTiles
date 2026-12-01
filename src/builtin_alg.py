@@ -1,8 +1,8 @@
 """The built-in "Generate XYZ tiles (GeoPackage)" algorithm and defaults.json.
 
 defaults.json holds fixed values for parameters of the built-in algorithm, by
-their real names (e.g. "TILE_FORMAT", "METATILESIZE"). Parameters the user sets
-in the plugin (extent, zooms, output) cannot be put there; parameters not listed
+their real names (e.g. "TILE_FORMAT", "DPI"). Parameters the user sets in the
+plugin (extent, zooms, metatile size, output) cannot be put there; parameters not listed
 keep the built-in default.
 """
 
@@ -22,7 +22,7 @@ from qgis.core import (
 DEFAULTS_PATH = Path(__file__).resolve().parent.parent / "defaults.json"
 
 #: set by the plugin from its own parameters
-USER_PARAMETERS = ("EXTENT", "ZOOM_MIN", "ZOOM_MAX", "OUTPUT_FILE")
+USER_PARAMETERS = ("EXTENT", "ZOOM_MIN", "ZOOM_MAX", "METATILESIZE", "OUTPUT_FILE")
 
 
 class ConfigError(ValueError):

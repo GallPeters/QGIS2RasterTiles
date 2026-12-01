@@ -45,6 +45,7 @@ Processing Toolbox → **QGIS2RasterTiles**
 | Minimum / maximum zoom | 0–25 |
 | CPU usage limit (%) | share of the CPU cores to use |
 | Tile generation method | *Built-in tool* (one process) or *Parallel workers* (faster, especially for sparse data) |
+| Metatile size | tiles rendered together (default 8). Larger, e.g. 16, is faster where the whole map has features; 8 or less skips more where features are scattered. Don't merge outputs made with different sizes. |
 | Output directory | gets `tiles.gpkg` |
 
 **Merge XYZ tiles (GPKG)** merges tile GeoPackages into one, e.g. a zooms 0–18 result and a zoom 19 result.
@@ -54,7 +55,7 @@ The inputs must share the same tile matrix; a tile present in several inputs is 
 
 [`defaults.json`](defaults.json) holds fixed values for the built-in tool's parameters, by their real names:
 `TARGET_CRS`, `Z0_EXTENT`, `Z0_MATRIX_WIDTH`, `Z0_MATRIX_HEIGHT`, `TILE_WIDTH`, `TILE_HEIGHT`, `DPI`,
-`BACKGROUND_COLOR`, `ANTIALIAS`, `TILE_FORMAT`, `QUALITY`, `METATILESIZE`, `SKIP_EMPTY_TILES`.
+`BACKGROUND_COLOR`, `ANTIALIAS`, `TILE_FORMAT`, `QUALITY`, `SKIP_EMPTY_TILES`.
 Parameters not listed keep the built-in default. `TARGET_CRS` is also the CRS of the packaged layers.
 
 ## License

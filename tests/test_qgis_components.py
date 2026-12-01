@@ -57,7 +57,7 @@ class Defaults(unittest.TestCase):
         d = load_defaults(self.alg)
         self.assertEqual(self.alg.id(), "native:tilesxyzgpkg")
         self.assertEqual(d["TILE_FORMAT"], 0)  # "PNG" -> enum index
-        self.assertEqual(d["METATILESIZE"], 8)
+        self.assertNotIn("METATILESIZE", d)  # set in the tool dialog
         self.assertEqual(d["TARGET_CRS"], "EPSG:4326")
 
     def test_errors(self):
@@ -65,6 +65,8 @@ class Defaults(unittest.TestCase):
             load_defaults(self.alg, self.write({"TYPO": 1}))
         with self.assertRaisesRegex(ConfigError, "ZOOM_MIN"):
             load_defaults(self.alg, self.write({"ZOOM_MIN": 3}))  # set by the plugin's own parameter
+        with self.assertRaises(ConfigError):
+            load_defaults(self.alg, self.write({"METATILESIZE": 16}))  # also a dialog parameter
         with self.assertRaisesRegex(ConfigError, "TILE_FORMAT"):
             load_defaults(self.alg, self.write({"TILE_FORMAT": "TIFF"}))
 

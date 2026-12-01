@@ -58,6 +58,7 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
     ZOOM_MAX = "ZOOM_MAX"
     CPU_PERCENT = "CPU_PERCENT"
     METHOD = "METHOD"
+    METATILESIZE = "METATILESIZE"
     OUTPUT_DIR = "OUTPUT_DIR"
     METHODS = ["Built-in tool (one process)", "Parallel workers (several processes, empty areas skipped)"]
     OUTPUT_FILE = "OUTPUT_FILE"
@@ -84,6 +85,9 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
             "Tile generation method: 'Built-in tool' runs it once. 'Parallel workers' runs several copies "
             "at once, each on its own part of the map, and only where there are features; the parts are "
             "verified (no overlap, no gap) and merged into one GeoPackage.\n\n"
+            "Metatile size: tiles rendered together as one image. Larger (e.g. 16) is faster where the whole "
+            "map has features; 8 or smaller skips more where features are scattered. Tiles near metatile edges "
+            "depend on it, so do not merge outputs made with different sizes.\n\n"
             "Fixed tile settings are in defaults.json in the plugin folder. The result is "
             f"'{OUTPUT_NAME}' in the output directory.")
 
@@ -98,6 +102,13 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
             100, False, 1, 100))
         self.addParameter(QgsProcessingParameterEnum(
             self.METHOD, self.tr("Tile generation method"), [self.tr(m) for m in self.METHODS], defaultValue=0))
+        meta = QgsProcessingParameterNumber(
+            self.METATILESIZE, self.tr("Metatile size (tiles per side)"), Qgis.ProcessingNumberParameterType.Integer,
+            8, False, 1, 20)
+        meta.setHelp(self.tr("Tiles rendered together as one image (the built-in tool's METATILESIZE). Larger is "
+                             "faster where the whole map has features; smaller skips more where features are "
+                             "scattered (Parallel workers). Labels and symbols near metatile edges depend on it."))
+        self.addParameter(meta)
         self.addParameter(QgsProcessingParameterFolderDestination(self.OUTPUT_DIR, self.tr("Output directory")))
         self.addOutput(QgsProcessingOutputFile(self.OUTPUT_FILE, self.tr("Tiles GeoPackage")))
         self.addOutput(QgsProcessingOutputNumber(self.TILE_COUNT, self.tr("Number of tiles")))
@@ -142,6 +153,7 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
         self.zoom_max = self.parameterAsInt(parameters, self.ZOOM_MAX, context)
         self.cpu_percent = self.parameterAsInt(parameters, self.CPU_PERCENT, context)
         self.method = self.parameterAsEnum(parameters, self.METHOD, context)
+        self.defaults["METATILESIZE"] = self.parameterAsInt(parameters, self.METATILESIZE, context)
         self.extent_rect = Rect(rect.xMinimum(), rect.yMinimum(), rect.xMaximum(), rect.yMaximum())
         self.non_vector = len(self.visible_ids) != len(self.vector_ids)
         self.out_dir = self.parameterAsString(parameters, self.OUTPUT_DIR, context)

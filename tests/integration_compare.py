@@ -98,6 +98,7 @@ def main() -> int:
     ap.add_argument("--extent", default="34.70,34.90,31.98,32.18", help="xmin,xmax,ymin,ymax in EPSG:4326")
     ap.add_argument("--method", type=int, default=0, help="0 = built-in tool, 1 = parallel workers")
     ap.add_argument("--visible-from", type=float, default=0, help="layers visible only below this scale")
+    ap.add_argument("--metatile", type=int, default=8, help="METATILESIZE for both runs")
     ap.add_argument("--rules-visible-from", type=float, default=0, help="rules/labels visible only below this scale")
     a = ap.parse_args()
     shutil.rmtree(a.out, ignore_errors=True)
@@ -132,6 +133,7 @@ def main() -> int:
 
     xyz = find_xyz_gpkg_algorithm()
     defaults = load_defaults(xyz)
+    defaults["METATILESIZE"] = a.metatile
     ref = os.path.join(a.out, "builtin.gpkg")
     args = [find_qgis_process(QgsApplication.prefixPath()), "run", xyz.id(), f"--PROJECT_PATH={project_path}",
             f"--EXTENT={extent}", f"--ZOOM_MIN={a.zmin}", f"--ZOOM_MAX={a.zmax}", f"--OUTPUT_FILE={ref}"]
@@ -158,7 +160,7 @@ def main() -> int:
     print(f"[plugin] zooms {a.zmin}-{a.zmax} ...", flush=True)
     t0 = time.monotonic()
     res, ok = reg.algorithmById("qgis2rastertiles:xyztilesgpkg").run(
-        {"EXTENT": extent, "ZOOM_MIN": a.zmin, "ZOOM_MAX": a.zmax, "CPU_PERCENT": 100, "METHOD": a.method,
+        {"EXTENT": extent, "ZOOM_MIN": a.zmin, "ZOOM_MAX": a.zmax, "CPU_PERCENT": 100, "METHOD": a.method, "METATILESIZE": a.metatile,
          "OUTPUT_DIR": os.path.join(a.out, "plugin")}, ctx, Fb())
     t_plugin = time.monotonic() - t0
     stop.set()

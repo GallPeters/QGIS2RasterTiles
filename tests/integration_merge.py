@@ -72,7 +72,7 @@ def main() -> int:
     ref = os.path.join(a.out, "builtin_z12-17.gpkg")
     args = [find_qgis_process(QgsApplication.prefixPath()), "run", xyz.id(), f"--PROJECT_PATH={project}",
             f"--EXTENT={EXTENT}", "--ZOOM_MIN=12", "--ZOOM_MAX=17", f"--OUTPUT_FILE={ref}"]
-    args += [f"--{k}={as_argument(v)}" for k, v in load_defaults(xyz).items()]
+    args += [f"--{k}={as_argument(v)}" for k, v in load_defaults(xyz).items()] + ["--METATILESIZE=8"]
     cp = subprocess.run(args, capture_output=True, text=True)
     assert cp.returncode == 0, cp.stdout[-2000:]
 

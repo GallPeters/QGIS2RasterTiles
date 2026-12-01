@@ -10,6 +10,5 @@
   "ANTIALIAS": true,
   "TILE_FORMAT": "PNG",
   "QUALITY": 75,
-  "METATILESIZE": 8,
   "SKIP_EMPTY_TILES": true
 }

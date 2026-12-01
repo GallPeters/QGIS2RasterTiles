@@ -47,6 +47,7 @@ Plugin vs built-in (tile bytes, file structure, timing, priority of the renderin
 
     python-qgis-dev.bat tests/integration_compare.py --zmin 12 --zmax 19 --method 0
     python-qgis-dev.bat tests/integration_compare.py --zmin 12 --zmax 19 --method 1
+    python-qgis-dev.bat tests/integration_compare.py --zmin 12 --zmax 18 --method 1 --metatile 16
     python-qgis-dev.bat tests/integration_compare.py --zmin 10 --zmax 16 --method 1 --visible-from 10000
     python-qgis-dev.bat tests/integration_compare.py --zmin 10 --zmax 16 --method 1 --rules-visible-from 10000
     python-qgis-dev.bat tests/integration_merge.py
