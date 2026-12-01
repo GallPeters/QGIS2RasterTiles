@@ -34,11 +34,17 @@ from .scale_visibility import ALL, Interval, drawable_rows, metatile_row_scales
 from .sysload import available_memory_gb
 from .tile_grid import Rect, TileGrid, TileRange
 
-EDGE_MARGIN_PX = 100          # symbols/labels reach at most this far beyond their feature
+#: QGIS fetches, for each metatile, the features whose geometry intersects the metatile's
+#: extent (QgsMapRendererJob::prepareJobs, QgsVectorLayerRenderer: setFilterRect, the OGR
+#: provider tests the geometry), grown only by QgsFeatureRenderer::modifyRequestExtent
+#: (the symbols' extent buffer, see scale_visibility.symbol_reach). Symbols and labels of
+#: other features are never drawn in it, so the margin is that buffer plus 1 pixel of rounding.
+EDGE_MARGIN_PX = 1
 SPLIT_TILE_THRESHOLD = 20000  # zooms with fewer tiles than this run as full-extent jobs
 RAM_PER_JOB_GB = 2.0
 COST_PER_FEATURE_S = 0.0005
-UNBOUNDED_RENDERERS = {"invertedPolygonRenderer"}  # draw outside their features
+#: renderers that draw outside their features or widen the request by their own setting
+UNBOUNDED_RENDERERS = {"invertedPolygonRenderer", "heatmapRenderer"}
 
 
 def run_parallel(*, xyz, defaults: Dict[str, Any], crs_authid: str, extent: Rect, zmin: int, zmax: int,
@@ -73,10 +79,10 @@ def run_parallel(*, xyz, defaults: Dict[str, Any], crs_authid: str, extent: Rect
         # symbols' extent buffer; the margin must be at least that wide.
         margin_px, margin_units = EDGE_MARGIN_PX, 0.0
         if reach is not None:
-            margin_px, margin_units = max(EDGE_MARGIN_PX, reach[0] + 1), reach[1] * 1.001
+            margin_px, margin_units = reach[0] + EDGE_MARGIN_PX, reach[1] * 1.001
         occ = Occupancy(grid, extent, range(split, zmax + 1), metatile, margin_px, margin_units)
         if has_non_vector or any(renderers.get(lid) in UNBOUNDED_RENDERERS for lid in sources):
-            info("   a visible layer draws everywhere (raster, inverted polygons): no empty areas skipped")
+            info("   a visible layer draws everywhere (raster, inverted polygons, heatmap): no empty areas skipped")
             occ.mark_all()
         elif reach is None:
             info("   a symbol has a data-defined extent buffer: no empty areas skipped")
