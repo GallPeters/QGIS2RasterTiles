@@ -14,7 +14,7 @@ import os
 import shutil
 import sqlite3
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Optional, Sequence, Tuple
 
 log = logging.getLogger("qgis2rastertiles." + __name__.rsplit(".", 1)[-1])
 

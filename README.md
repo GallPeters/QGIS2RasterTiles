@@ -11,21 +11,20 @@
 ## Why
 
 QGIS's *Generate XYZ tiles (GeoPackage)* keeps only a few CPU cores busy and renders every metatile, even empty ones.
-QGIS2RasterTiles runs the same tool on a lean local copy of your project, at normal priority, either once or as several parallel workers.
+QGIS2RasterTiles runs the same tool on a copy of your project, at normal priority, either once or as several parallel workers.
 The output is identical to the built-in tool's: the same tiles, tables, tile matrix, extent and SQLite settings.
 
 ## How it works
 
-1. **Package Layers:** the visible vector layers go into one GeoPackage, in the target CRS, with their filters applied.
-2. **Copy** the project into a temp folder.
-3. **Point** the copy's layers to the GeoPackage.
-4. **Remove** the layer filters and the fields the styles don't use.
-5. **Run** *Generate XYZ tiles (GeoPackage)* on the copy, at normal priority, with the chosen method:
+1. **Copy** the project into a temp folder. The layers keep their own data, filters, joins and virtual fields:
+   repackaging the data would change the order in which QGIS reads overlapping features, and with it the tiles.
+2. **Run** *Generate XYZ tiles (GeoPackage)* on the copy, at normal priority, with the chosen method:
    - **Built-in tool:** one process.
    - **Parallel workers:** several processes at once, each on its own part of the map, only where something can be drawn:
      where there are features, and only at zooms and scales inside the layers' scale ranges (layer, renderer rules, labels).
      Scales are computed with the built-in tool's own map settings; a zoom skipped because nothing is visible there still gets a
      one-tile built-in job that must come back empty.
+     All workers read the layers' own data at the same time.
      Before rendering, the plan is checked: every metatile is in exactly one job (no overlap, no gap).
      After rendering, each part is checked to hold only its own tiles, the parts are merged with zero duplicates allowed, and the result must open in GDAL with every zoom level.
 
@@ -56,7 +55,9 @@ The inputs must share the same tile matrix; a tile present in several inputs is 
 [`defaults.json`](defaults.json) holds fixed values for the built-in tool's parameters, by their real names:
 `TARGET_CRS`, `Z0_EXTENT`, `Z0_MATRIX_WIDTH`, `Z0_MATRIX_HEIGHT`, `TILE_WIDTH`, `TILE_HEIGHT`, `DPI`,
 `BACKGROUND_COLOR`, `ANTIALIAS`, `TILE_FORMAT`, `QUALITY`, `SKIP_EMPTY_TILES`.
-Parameters not listed keep the built-in default. `TARGET_CRS` is also the CRS of the packaged layers.
+Parameters not listed keep the built-in default.
+
+Temporary (memory) layers and unsaved edits are refused: the tiles are rendered in a separate process, which only reads saved data.
 
 ## License
 

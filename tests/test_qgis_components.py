@@ -1,4 +1,4 @@
-"""QGIS tests: field analysis, defaults.json, the project copy (steps 1-5).
+"""QGIS tests: defaults.json, the project copy, the feature scan, scale visibility.
 
 Run with the QGIS Python, e.g. on Windows/OSGeo4W:
     cd tests
@@ -7,7 +7,6 @@ Run with the QGIS Python, e.g. on Windows/OSGeo4W:
 
 import json
 import os
-import sqlite3
 import tempfile
 import unittest
 
@@ -17,29 +16,14 @@ start_qgis()
 
 from qgis.core import (  # noqa: E402
     Qgis,
-    QgsApplication,
-    QgsMarkerSymbol,
-    QgsPalLayerSettings,
-    QgsProcessingContext,
-    QgsProcessingFeedback,
+    QgsProcessingException,
     QgsProject,
-    QgsRuleBasedLabeling,
-    QgsRuleBasedRenderer,
     QgsVectorLayer,
-    QgsVectorLayerSimpleLabeling,
 )
 
-from src.algorithm import check_feature_counts, prepare_project_copy, write_project_copy  # noqa: E402
+from src.algorithm import check_readable, write_project_copy  # noqa: E402
 from src.builtin_alg import ConfigError, find_xyz_gpkg_algorithm, load_defaults  # noqa: E402
-from src.field_analysis import analyze_layer_fields  # noqa: E402
 from src.qgis_process import last_percent, profile_arguments  # noqa: E402
-
-
-def init_processing():
-    import sys
-    sys.path.append(os.path.join(QgsApplication.prefixPath(), "python", "plugins"))
-    from processing.core.Processing import Processing
-    Processing.initialize()
 
 
 class Defaults(unittest.TestCase):
@@ -71,7 +55,9 @@ class Defaults(unittest.TestCase):
             load_defaults(self.alg, self.write({"TILE_FORMAT": "TIFF"}))
 
 
-class FieldAnalysis(unittest.TestCase):
+class ProjectCopy(unittest.TestCase):
+    """Step 1 (the project copy), the readability check and the feature scan on the test project."""
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -83,98 +69,50 @@ class FieldAnalysis(unittest.TestCase):
         cls.project.clear()
         cls.tmp.cleanup()
 
-    def layer(self, name):
-        return self.project.mapLayersByName(name)[0]
-
-    def test_rule_based_dd_and_virtual(self):
-        a = analyze_layer_fields(self.layer("poi"))
-        self.assertFalse(a.keep_all, a.warnings)
-        self.assertEqual(set(a.required), {"kind", "size", "prio", "label_txt"})
-
-    def test_categorized_and_simple_labels(self):
-        self.assertEqual(set(analyze_layer_fields(self.layer("roads")).required), {"cls", "w"})
-        self.assertEqual(set(analyze_layer_fields(self.layer("parks")).required), {"pname"})
-
-    def test_else_rules(self):
-        lyr = QgsVectorLayer("Point?crs=EPSG:4326&field=kind:string&field=junk:string&field=name:string", "t", "memory")
-        root = QgsRuleBasedRenderer.Rule(None)
-        root.appendChild(QgsRuleBasedRenderer.Rule(QgsMarkerSymbol.createSimple({}), 0, 0, "\"kind\" = 'a'", "a"))
-        e = QgsRuleBasedRenderer.Rule(QgsMarkerSymbol.createSimple({}), 0, 0, "", "")
-        e.setIsElse(True)
-        root.appendChild(e)
-        lyr.setRenderer(QgsRuleBasedRenderer(root))
-        s = QgsPalLayerSettings()
-        s.fieldName = "name"
-        lroot = QgsRuleBasedLabeling.Rule(None)
-        le = QgsRuleBasedLabeling.Rule(QgsPalLayerSettings(s), 0, 0, "", "")
-        le.setIsElse(True)
-        lroot.appendChild(le)
-        lyr.setLabeling(QgsRuleBasedLabeling(lroot))
-        lyr.setLabelsEnabled(True)
-        a = analyze_layer_fields(lyr)
-        self.assertEqual((a.keep_all, set(a.required), a.warnings), (False, {"kind", "name"}, []))
-
-    def test_unparseable_keeps_all(self):
-        lyr = self.layer("parks").clone()
-        s = lyr.labeling().settings()
-        s.fieldName = "concat(\"pname\", "
-        s.isExpression = True
-        lyr.setLabeling(QgsVectorLayerSimpleLabeling(s))
-        self.assertTrue(analyze_layer_fields(lyr).keep_all)
-
-
-class ProjectCopy(unittest.TestCase):
-    """Steps 1-5 on the test project."""
-
-    def test_package_and_copy(self):
-        init_processing()
-        import processing
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        project = QgsProject.instance()
-        project.read(build_test_project(os.path.join(tmp.name, "src")))
-        root = project.layerTreeRoot()
-        visible = {n.layerId() for n in root.findLayers() if n.isVisible()}
-        ids = [lyr.id() for lyr in root.layerOrder() if lyr.id() in visible]
-        self.assertEqual([project.mapLayer(i).name() for i in ids], ["poi", "roads", "parks"])
-        ctx = QgsProcessingContext()
-        ctx.setProject(project)
-        pkg = os.path.join(tmp.name, "data.gpkg")
-        res = processing.run("native:package", {"LAYERS": ids, "OUTPUT": pkg, "OVERWRITE": True, "SAVE_STYLES": True,
-                                                "CRS": "EPSG:4326"}, context=ctx, feedback=QgsProcessingFeedback())
-        sources = dict(zip(ids, res["OUTPUT_LAYERS"]))
-        total, counts = check_feature_counts(project, sources)
-        self.assertEqual(total, 342 + 12 + 2)  # poi filter applied
-        self.assertEqual(sorted(counts.values()), [2, 12, 342])
-
-        copy = os.path.join(tmp.name, "copy.qgz")
-        name = project.fileName()
-        write_project_copy(project, copy)
-        self.assertEqual(project.fileName(), name)  # the open project is unchanged
-        kept, dropped, renderers, _, reach = prepare_project_copy(copy, sources, ids)
-        self.assertEqual(reach, (0.0, 0.0))  # no symbol extent buffer in the test styles
-        self.assertEqual(sorted(renderers.values()), ["RuleRenderer", "categorizedSymbol", "singleSymbol"])
-        self.assertGreater(dropped, 0)
-        project.clear()
-
+    def test_copy_keeps_the_layers_own_data(self):
+        poi = self.project.mapLayersByName("poi")[0]
+        copy = os.path.join(self.tmp.name, "copy.qgz")
+        name = self.project.fileName()
+        write_project_copy(self.project, copy)
+        self.assertEqual(self.project.fileName(), name)  # the open project is unchanged
         p = QgsProject()
         self.assertTrue(p.read(copy))
-        self.assertEqual([lyr.name() for lyr in p.layerTreeRoot().layerOrder()], ["poi", "roads", "parks"])
-        poi = p.mapLayersByName("poi")[0]
-        self.assertIn("data.gpkg", poi.source())
-        self.assertEqual(poi.subsetString(), "")
-        self.assertEqual(poi.featureCount(), 342)
-        self.assertEqual(poi.renderer().type(), "RuleRenderer")
-        self.assertEqual(poi.labeling().type(), "rule-based")
-        names = [f.name() for f in poi.fields()]
-        self.assertEqual(names.count("label_txt"), 1)  # real column, no duplicate virtual field
-        self.assertEqual(set(names) - {"fid"}, {"kind", "size", "prio", "label_txt"})
+        c = p.mapLayersByName("poi")[0]
+        self.assertEqual(c.source(), poi.source())  # the original data, not a package
+        self.assertEqual(c.subsetString(), poi.subsetString())  # its filter
+        self.assertEqual(c.featureCount(), 342)
+        self.assertIn("label_txt", [f.name() for f in c.fields()])  # its virtual field
+        self.assertEqual([lyr.name() for lyr in p.layerTreeRoot().layerOrder()],
+                         [lyr.name() for lyr in self.project.layerTreeRoot().layerOrder()])
         self.assertEqual(p.scaleMethod(), Qgis.ScaleCalculationMethod.AtEquator)
         p.clear()
-        con = sqlite3.connect(pkg)
-        cols = [r[1] for r in con.execute('PRAGMA table_info("roads")')]
-        con.close()
-        self.assertEqual(set(cols) - {"fid", "geom"}, {"cls", "w"})  # unused columns dropped in the package
-        tmp.cleanup()
+
+    def test_check_readable(self):
+        check_readable(list(self.project.mapLayers().values()))  # files only: fine
+        mem = QgsVectorLayer("Point?crs=EPSG:4326", "scratch", "memory")
+        with self.assertRaisesRegex(QgsProcessingException, "temporary layer"):
+            check_readable([mem])
+        roads = self.project.mapLayersByName("roads")[0]
+        roads.startEditing()
+        try:
+            roads.deleteFeature(next(roads.getFeatures()).id())
+            with self.assertRaisesRegex(QgsProcessingException, "unsaved edits"):
+                check_readable([roads])
+        finally:
+            roads.rollBack()
+
+    def test_scan_reads_the_layer_as_the_renderer(self):
+        from qgis.core import QgsCoordinateReferenceSystem, QgsVectorLayerFeatureSource
+        from src.occupancy_scan import scan_source
+        from src.partition import Occupancy
+        from src.tile_grid import Rect, TileGrid
+        poi = self.project.mapLayersByName("poi")[0]  # EPSG:3857, filter "id % 7 <> 0"
+        g = TileGrid.for_target("EPSG:4326", (-180, 180, -90, 90), 2, 1, 256, 256)
+        occ = Occupancy(g, Rect(34.70, 31.98, 34.90, 32.18), [16], 8, 1)
+        total, with_geom, ok = scan_source(QgsVectorLayerFeatureSource(poi), QgsCoordinateReferenceSystem("EPSG:4326"),
+                                           self.project.transformContext(), occ, lambda: False)
+        self.assertEqual((total, with_geom, ok), (342, 342, True))  # filtered, all transformed
+        self.assertGreater(occ.zooms[16].occupied_count, 0)
 
 
 class ScaleVisibility(unittest.TestCase):

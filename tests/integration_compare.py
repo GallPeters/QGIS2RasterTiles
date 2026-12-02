@@ -99,11 +99,23 @@ def main() -> int:
     ap.add_argument("--method", type=int, default=0, help="0 = built-in tool, 1 = parallel workers")
     ap.add_argument("--visible-from", type=float, default=0, help="layers visible only below this scale")
     ap.add_argument("--metatile", type=int, default=8, help="METATILESIZE for both runs")
+    ap.add_argument("--project", help="use this existing project (read only) instead of the test project")
+    ap.add_argument("--same-names", action="store_true", help="give all test layers the name 'roads' (any case)")
     ap.add_argument("--rules-visible-from", type=float, default=0, help="rules/labels visible only below this scale")
     a = ap.parse_args()
     shutil.rmtree(a.out, ignore_errors=True)
-    project_path = build_test_project(os.path.join(a.out, "src"))
+    os.makedirs(a.out)
+    if a.project and (a.visible_from or a.rules_visible_from or a.same_names):
+        ap.error("--visible-from / --rules-visible-from would change the project: not with --project")
+    project_path = a.project or build_test_project(os.path.join(a.out, "src"))
     extent = f"{a.extent} [EPSG:4326]"
+    if a.same_names:
+        p = QgsProject.instance()
+        p.read(project_path)
+        for lyr, name in zip(p.mapLayers().values(), ("roads", "ROADS", "Roads", "roads")):
+            lyr.setName(name)
+        p.write(project_path)
+        p.clear()
     if a.visible_from or a.rules_visible_from:
         p = QgsProject.instance()
         p.read(project_path)
@@ -184,7 +196,12 @@ def main() -> int:
         if sa[k] != sb[k]:
             print(f"STRUCTURE DIFFERS: {k}\n   built-in: {sa[k]}\n   plugin:   {sb[k]}")
     print(f"\npriority of qgis_process during the plugin run: {seen}")
-    print(f"Timing: built-in {t_builtin:.1f}s, plugin {t_plugin:.1f}s (includes packaging and the project copy)")
+    print(f"Timing: built-in {t_builtin:.1f}s, plugin {t_plugin:.1f}s (includes the project copy and planning)")
+    for name, path in (("built-in", ref), ("plugin", res["OUTPUT_FILE"])):
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        n, size = con.execute("SELECT COUNT(*), SUM(LENGTH(tile_data)) FROM tiles").fetchone()
+        con.close()
+        print(f"{name:8s} file: {os.path.getsize(path):,} bytes; {n:,} tiles; tile data {size or 0:,} bytes")
     print("RESULT:", "identical tiles" if same else ("same tile keys, some pixels differ" if keys_ok else "TILE KEYS DIFFER"),
           "and identical structure" if struct_ok else "but STRUCTURE DIFFERS")
     project.clear()

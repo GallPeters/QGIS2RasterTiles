@@ -27,8 +27,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from .job_runner import Concurrency, JobSpec, run_jobs, run_one
 from .merger import merge_parts
 from .run_log import fmt_duration
-from .occupancy_scan import scan_layer
-from .partition import (CostModel, Job, Occupancy, PartitionPlan, PlanError, build_plan, choose_split_zoom,
+from .occupancy_scan import scan_source
+from .partition import (CostModel, Job, Occupancy, PlanError, build_plan, choose_split_zoom,
                         parse_extent, verify_parts, verify_plan)
 from .scale_visibility import ALL, Interval, drawable_rows, metatile_row_scales
 from .sysload import available_memory_gb
@@ -47,28 +47,38 @@ COST_PER_FEATURE_S = 0.0005
 UNBOUNDED_RENDERERS = {"invertedPolygonRenderer", "heatmapRenderer"}
 
 
+def grid_for(xyz, defaults: Dict[str, Any], crs_authid: str) -> TileGrid:
+    """The built-in tool's tile grid for these settings."""
+    def value(key):
+        return defaults.get(key, xyz.parameterDefinition(key).defaultValue())
+
+    z0 = value("Z0_EXTENT")
+    return TileGrid.for_target(crs_authid, parse_extent(str(z0)) if z0 else (0, 1, 0, 1),
+                               int(value("Z0_MATRIX_WIDTH")), int(value("Z0_MATRIX_HEIGHT")),
+                               int(value("TILE_WIDTH")), int(value("TILE_HEIGHT")))
+
+
 def run_parallel(*, xyz, defaults: Dict[str, Any], crs_authid: str, extent: Rect, zmin: int, zmax: int,
-                 make_args: Callable[[Rect, int, int, str], List[str]], sources: Dict[str, str],
-                 counts: Dict[str, int], renderers: Dict[str, str], has_non_vector: bool, output: str,
+                 make_args: Callable[[Rect, int, int, str], List[str]], layers: List[Tuple[str, Any, str]],
+                 dest_crs, transform_context, feature_estimate: int, has_non_vector: bool, output: str,
                  work: str, cpu_percent: int, feedback, info: Callable[[str], None],
                  scale_ranges: Optional[List[Interval]] = None, scale_method=None,
                  ellipsoid: str = "", reach: Optional[Tuple[float, float]] = (0.0, 0.0)) -> Dict[str, Any]:
     """Plan, verify, render in parallel, verify, merge. Returns summary values.
 
+    ``layers``: (name, QgsVectorLayerFeatureSource, renderer type) of every visible vector
+    layer, read as the renderer reads them (original data, layer filter applied).
     ``reach``: (pixels, map units) beyond a metatile from which QGIS still draws a
     layer's features (largest symbol extent buffer); None = unknown.
     """
     def value(key):
         return defaults.get(key, xyz.parameterDefinition(key).defaultValue())
 
-    z0 = value("Z0_EXTENT")
-    grid = TileGrid.for_target(crs_authid, parse_extent(str(z0)) if z0 else (0, 1, 0, 1),
-                               int(value("Z0_MATRIX_WIDTH")), int(value("Z0_MATRIX_HEIGHT")),
-                               int(value("TILE_WIDTH")), int(value("TILE_HEIGHT")))
+    grid = grid_for(xyz, defaults, crs_authid)
     metatile = int(value("METATILESIZE"))
     skip_empty = bool(value("SKIP_EMPTY_TILES"))
     split = choose_split_zoom(grid, extent, zmin, zmax, SPLIT_TILE_THRESHOLD)
-    total_features = sum(counts.values())
+    total_features = feature_estimate
     logs = os.path.join(work, "logs")
     os.makedirs(logs, exist_ok=True)
 
@@ -81,19 +91,25 @@ def run_parallel(*, xyz, defaults: Dict[str, Any], crs_authid: str, extent: Rect
         if reach is not None:
             margin_px, margin_units = reach[0] + EDGE_MARGIN_PX, reach[1] * 1.001
         occ = Occupancy(grid, extent, range(split, zmax + 1), metatile, margin_px, margin_units)
-        if has_non_vector or any(renderers.get(lid) in UNBOUNDED_RENDERERS for lid in sources):
+        if has_non_vector or any(kind in UNBOUNDED_RENDERERS for _, _, kind in layers):
             info("   a visible layer draws everywhere (raster, inverted polygons, heatmap): no empty areas skipped")
             occ.mark_all()
         elif reach is None:
             info("   a symbol has a data-defined extent buffer: no empty areas skipped")
             occ.mark_all()
         else:
-            for lid, uri in sources.items():
-                read, _ = scan_layer(uri, occ, feedback.isCanceled)
+            total_features = 0
+            for name, source, _ in layers:
+                read, _, all_transformed = scan_source(source, dest_crs, transform_context, occ, feedback.isCanceled)
                 if feedback.isCanceled():
                     return {}
-                if read != counts[lid]:
-                    raise PlanError(f"{uri}: read {read} features, {counts[lid]} packaged")
+                total_features += read
+                if not all_transformed:
+                    info(f"   '{name}': some geometries cannot be transformed to the target CRS: "
+                         f"no empty areas skipped")
+                    occ.mark_all()
+                    break
+            info(f"   scanned {total_features} features of {len(layers)} layer(s)")
 
     # where nothing can be drawn at the metatile's scale (layer, rule and label scale ranges)
     skip_zooms = set()
