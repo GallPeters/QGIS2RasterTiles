@@ -11,8 +11,10 @@ the feature ids (written to the GeoPackage's fid column), so styles, labels, rul
 joins, virtual fields and auxiliary storage work as on the original layer.
 
 Only the features that can be drawn are copied: those intersecting the area of the
-requested tiles grown by the largest symbol extent buffer (QGIS fetches nothing
-else for a metatile). Joined layers and layers whose reach is unknown are copied whole.
+tiles of the lowest requested zoom at which the layer is drawn (its scale ranges:
+layer, renderer rules, labels), grown by its largest symbol extent buffer (QGIS
+fetches nothing else for a metatile). A layer drawn at none of the requested zooms
+gets an empty copy. Joined layers and layers whose reach is unknown are copied whole.
 
 A copy has a new spatial index: where features overlap, QGIS may read them in
 another order than from the original data, so such tiles can differ from the
@@ -40,6 +42,7 @@ class LayerToCopy:
     provider: str
     feature_count: int
     rect: object = None  # copy only the features in this QgsRectangle (layer CRS); None = every feature
+    empty: bool = False  # drawn at none of the requested zooms: the copy keeps the fields, no feature
     path: str = ""
 
 
@@ -114,7 +117,7 @@ def copy_layer(item: LayerToCopy, path: str, transform_context, is_canceled: Cal
     written = 0
     shift = 1 if fid_name is not None else 0
     try:
-        for f in item.source.getFeatures(req):
+        for f in ([] if item.empty else item.source.getFeatures(req)):
             out = QgsFeature(out_fields, f.id())
             attrs = list(f.attributes())
             out.setAttributes(([f.id()] if shift else []) + attrs)

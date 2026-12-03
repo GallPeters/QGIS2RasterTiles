@@ -50,9 +50,11 @@ from .builtin_alg import ConfigError, as_argument, find_xyz_gpkg_algorithm, load
 from .job_runner import JobsCanceled
 from .local_copy import (LayerToCopy, copy_folder, copy_layer, copy_layers_needed, copy_source, drawn_area,
                          layer_rect, point_project_to_copies)
+from .project_functions import ENV as FUNCTIONS_ENV
+from .project_functions import function_names, loaded_project_code, write_code
 from .parallel import UNBOUNDED_RENDERERS, check_output, grid_for, run_parallel
 from .run_log import RunLog, fmt_duration
-from .scale_visibility import drawable_scale_ranges, symbol_reach
+from .scale_visibility import ALL, drawable_rows, drawable_scale_ranges, metatile_row_scales, symbol_reach
 from .tile_grid import Rect
 
 OUTPUT_NAME = "tiles.gpkg"
@@ -192,6 +194,7 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
         self.transform_context = project.transformContext()
         self.prefix = QgsApplication.prefixPath()
         self.settings_dir = QgsApplication.qgisSettingsDirPath()
+        self.functions_code = loaded_project_code(project)  # project functions loaded in this QGIS
 
         # what the parallel plan needs from the styles, and the layers as the renderer reads them
         dpi = float(self.defaults.get("DPI", self.xyz.parameterDefinition("DPI").defaultValue()))
@@ -224,15 +227,38 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
         """What the copy of a layer needs, read here in the main thread (the provider's
         feature source is then read in the worker thread)."""
         dp = lyr.dataProvider()
-        rect = None
-        if kind is not None and kind not in UNBOUNDED_RENDERERS:  # visible, drawn only near its features
-            grid = grid_for(self.xyz, self.defaults, self.crs.authid())
-            area = drawn_area(grid, self.extent_rect, self.zoom_min, symbol_reach(lyr, dpi))
-            if area is not None:
-                rect = layer_rect(QgsRectangle(area.xmin, area.ymin, area.xmax, area.ymax), self.crs, lyr.crs(),
-                                  self.transform_context)
+        rect, empty = None, False
+        if kind is not None:  # visible (not only joined)
+            first = self._first_drawn_zoom(drawable_scale_ranges(lyr), dpi)
+            if first is None:
+                empty = True  # no requested zoom draws it
+            elif kind not in UNBOUNDED_RENDERERS:  # drawn only near its features
+                grid = grid_for(self.xyz, self.defaults, self.crs.authid())
+                area = drawn_area(grid, self.extent_rect, first, symbol_reach(lyr, dpi))
+                if area is not None:
+                    rect = layer_rect(QgsRectangle(area.xmin, area.ymin, area.xmax, area.ymax), self.crs,
+                                      lyr.crs(), self.transform_context)
         return LayerToCopy(lyr.id(), lyr.name(), dp.featureSource(), dp.fields(), dp.wkbType(), lyr.crs(),
-                           dp.name(), max(0, dp.featureCount()), rect=rect)
+                           dp.name(), max(0, dp.featureCount()), rect=rect, empty=empty)
+
+    def _first_drawn_zoom(self, ranges, dpi: float) -> Optional[int]:
+        """Lowest requested zoom with a metatile row inside one of ``ranges`` (QGIS's own scale of the
+        row, as the parallel plan computes it), or None when no requested zoom draws them."""
+        if not ranges:
+            return None
+        if ALL in ranges:
+            return self.zoom_min
+        grid = grid_for(self.xyz, self.defaults, self.crs.authid())
+        cache = self.__dict__.setdefault("_row_scales", {})
+        ellipsoid = self.ellipsoid if self.ellipsoid and self.ellipsoid.upper() != "NONE" else ""
+        for z in range(self.zoom_min, self.zoom_max + 1):
+            if z not in cache:
+                mg = grid.metatile_grid(self.extent_rect, z, int(self.defaults["METATILESIZE"]))
+                cache[z] = metatile_row_scales(grid, mg, self.crs, dpi, self.scale_method, ellipsoid,
+                                               self.transform_context)
+            if drawable_rows(cache[z], ranges):
+                return z
+        return None
 
     # -- worker thread ----------------------------------------------------------------
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
@@ -299,8 +325,9 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
                 return False
             done += item.feature_count
             written_all += written
-            log.line(f"   '{item.name}' ({item.provider}): {written} features"
-                     + ("" if item.rect is None else " in the area of the tiles")
+            log.line(f"   '{item.name}' ({item.provider}): "
+                     + ("not drawn at the requested zooms, no feature copied" if item.empty else
+                        f"{written} features" + ("" if item.rect is None else " in the area of the tiles"))
                      + f" ({fmt_duration(time.monotonic() - t)})")
         paths = {c.layer_id: c.path for c in self.copies}
         point_project_to_copies(self.project_copy, paths)
@@ -329,6 +356,12 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
 
         how = "one process" if self.method == 0 else "parallel workers"
         log.start(f"[{n}/{n}] Starting {self.xyz.displayName()}: zooms {self.zoom_min}-{self.zoom_max}, {how}...")
+        env = {}
+        if self.functions_code:
+            env[FUNCTIONS_ENV] = write_code(self.functions_code, self.temp)
+            log.line("   project functions passed to the rendering processes: "
+                     + ", ".join(function_names(self.functions_code)))
+        previous_env = qgis_process.set_environment(env)
         try:
             if self.method == 0:
                 qgis_process.run(make_args(self.extent_rect, self.zoom_min, self.zoom_max, output),
@@ -346,6 +379,8 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
             if feedback.isCanceled():
                 return {}
             raise QgsProcessingException(str(e)) from e
+        finally:
+            qgis_process.set_environment(previous_env)
         if feedback.isCanceled():
             return {}
         try:

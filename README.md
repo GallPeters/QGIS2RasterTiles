@@ -19,7 +19,8 @@ By default the rendering processes read a local copy of the layers, so databases
 
 1. **Copy** the project into a temp folder.
 2. **Layer data** (*Local copy*, the default): every vector layer the tiles need (the visible layers and the layers they join)
-   is read once, in your QGIS, with its filter applied and only where the tiles can show it, and written to a GeoPackage in
+   is read once, in your QGIS, with its filter applied and only where the tiles can show it (the area of the tiles at the
+   lowest requested zoom where the layer is drawn; nothing from a layer that none of the requested zooms draws), and written to a GeoPackage in
    the temp folder. The project copy points at these files: the rendering processes never open the original data, so a
    production database is read once instead of by every worker, and layers from plugins (e.g. ST Geometry for Esri
    ST_Geometry in Oracle) work too. Styles, labels, rules, joins, virtual fields and feature ids stay.
@@ -69,6 +70,10 @@ original data (parallel and single runs on the same copy are identical). Choose 
 identical to the built-in tool's; then every process reads the layers' own data, so layers from plugins need the plugin
 to be started by `qgis_process` (`hasProcessingProvider=yes` and `initProcessing()`, checked before rendering) and
 database passwords must be saved.
+
+**Project functions** (Python expression functions stored in the project, used by symbols, labels or geometry
+generators) are loaded by the QGIS window only, not by the rendering processes. When your QGIS has loaded them (trusted
+project), the plugin runs the same code in every rendering process before it reads the project, so they draw as in QGIS.
 
 Unsaved edits are refused (the copy and the rendering processes read saved data). Temporary (memory) layers work only with
 *Local copy*. If the Parallel workers draw nothing where the layers have features, the run stops with an error and keeps

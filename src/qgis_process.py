@@ -20,9 +20,24 @@ CREATE_NO_WINDOW = 0x08000000
 NORMAL_PRIORITY_CLASS = 0x00000020
 
 
+#: environment variables added for the processes of the current run (see set_environment)
+_extra_env: Dict[str, str] = {}
+
+
+def set_environment(extra: Dict[str, str]) -> Dict[str, str]:
+    """Add ``extra`` to the environment of every qgis_process started from now on; returns the
+    previous additions (pass them back to restore)."""
+    global _extra_env
+    previous, _extra_env = _extra_env, dict(extra)
+    return previous
+
+
 def popen_options() -> Dict[str, Any]:
-    """subprocess options: normal priority, no console window (Windows)."""
-    return {"creationflags": CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS} if IS_WINDOWS else {}
+    """subprocess options: normal priority, no console window (Windows), the run's environment."""
+    opts: Dict[str, Any] = {"creationflags": CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS} if IS_WINDOWS else {}
+    if _extra_env:
+        opts["env"] = {**os.environ, **_extra_env}
+    return opts
 
 
 def find_qgis_process(prefix_path: str) -> str:

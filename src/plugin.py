@@ -13,6 +13,9 @@ class QGIS2RasterTilesPlugin:
         self.provider = None
 
     def initProcessing(self) -> None:  # noqa: N802
+        # in a rendering process started by this plugin: the project's functions, before the project is read
+        from .project_functions import load_from_environment
+        load_from_environment()
         self.provider = QGIS2RasterTilesProvider()
         QgsApplication.processingRegistry().addProvider(self.provider)
 

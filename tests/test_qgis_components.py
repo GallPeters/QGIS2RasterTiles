@@ -401,6 +401,19 @@ class LocalCopy(unittest.TestCase):
         self.assertEqual([f.name() for f in c.fields()], ["fid_1", "FID", "name"])  # FID is a field of its own
         self.assertEqual(sorted(f["FID"] for f in c.getFeatures()), [101, 103, 104, 106])
 
+    def test_empty_copy_keeps_the_fields(self):
+        from qgis.core import QgsCoordinateTransformContext
+        from src.local_copy import copy_layer, copy_source
+        poi = self.project.mapLayersByName("poi")[0]
+        item = self.item(poi)
+        item.empty = True
+        path = os.path.join(self.tmp.name, "poi_empty.gpkg")
+        self.assertEqual(copy_layer(item, path, QgsCoordinateTransformContext(), lambda: False, lambda w: None), 0)
+        c = QgsVectorLayer(copy_source(path), "e", "ogr")
+        self.assertTrue(c.isValid())
+        self.assertEqual(c.featureCount(), 0)
+        self.assertEqual([f.name() for f in c.fields()], [f.name() for f in poi.dataProvider().fields()])
+
     def test_rect(self):
         from qgis.core import QgsRectangle
         poi = self.project.mapLayersByName("poi")[0]
@@ -438,3 +451,43 @@ class LocalCopy(unittest.TestCase):
         self.assertNotIn(hidden.id(), paths)  # not drawn: not copied
         self.assertEqual(p.mapLayer(hidden.id()).source(), hidden.source())
         p.clear()
+
+
+class ProjectFunctions(unittest.TestCase):
+    """Project functions reach qgis_process: code read only when loaded here, run in the worker."""
+
+    CODE = ("from qgis.core import *\n\n"
+            "@qgsfunction(group='Custom', referenced_columns=[])\n"
+            "def q2rt_test_twice(x, feature, parent):\n"
+            "    return 2 * x\n")
+
+    def test_function_names(self):
+        from src.project_functions import function_names
+        self.assertEqual(function_names(self.CODE), ["q2rt_test_twice"])
+        self.assertEqual(function_names("def plain(): pass\n"), [])
+        self.assertEqual(function_names("this is not python ("), [])
+
+    def test_code_passed_only_when_loaded_here(self):
+        from qgis.core import QgsExpression
+        from src.project_functions import loaded_project_code
+        p = QgsProject()
+        self.assertIsNone(loaded_project_code(p))  # no project functions
+        p.writeEntry("ExpressionFunctions", "/pythonCode", self.CODE.replace("twice", "never"))
+        self.assertFalse(QgsExpression.isFunctionName("q2rt_test_never"))
+        self.assertIsNone(loaded_project_code(p))  # not loaded here (untrusted): the built-in draws without them
+
+    def test_worker_loads_the_code(self):
+        from qgis.core import QgsExpression, QgsExpressionContext
+        from src import project_functions as pf
+        with tempfile.TemporaryDirectory() as d:
+            path = pf.write_code(self.CODE, d)
+            os.environ[pf.ENV] = path
+            try:
+                self.assertEqual(pf.load_from_environment(), ["q2rt_test_twice"])
+            finally:
+                del os.environ[pf.ENV]
+        self.assertEqual(QgsExpression("q2rt_test_twice(21)").evaluate(QgsExpressionContext()), 42)
+        p = QgsProject()
+        p.writeEntry("ExpressionFunctions", "/pythonCode", self.CODE)
+        self.assertEqual(pf.loaded_project_code(p), self.CODE)  # now loaded: passed on to the workers
+        self.assertIsNone(pf.load_from_environment())  # no variable: nothing to do (the QGIS window)
