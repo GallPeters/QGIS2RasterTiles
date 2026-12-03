@@ -1,15 +1,17 @@
 """Generate XYZ tiles (GeoPackage) at full speed.
 
-1. Copy the project into the temp folder (.qgz, absolute paths). Nothing else is
-   changed: the layers keep their own data, filters, joins and virtual fields.
-2. Run the built-in "Generate XYZ tiles (GeoPackage)" on the copy with the fixed
-   parameters from defaults.json, in qgis_process at normal priority: once, or as
-   parallel workers, each on its own part of the map (see parallel.py).
+1. Copy the project into the temp folder (absolute paths).
+2. Layer data "Local copy" (default): read every vector layer the tiles need once,
+   here, and write it to a GeoPackage in the temp folder; the project copy points at
+   these files, so the workers never open the original data (databases, plugin
+   providers). See local_copy.py. "Original data": the layers keep their own data.
+3. Run the built-in "Generate XYZ tiles (GeoPackage)" on the project copy with the
+   fixed parameters from defaults.json, in qgis_process at normal priority: once, or
+   as parallel workers, each on its own part of the map (see parallel.py).
 
-The layers are not repackaged: rebuilding a layer's data changes the order in which
-QGIS reads its features in an area (through the rebuilt spatial index), and with it
-which overlapping symbol is on top and which label wins - the tiles would differ from
-the built-in tool's.
+A local copy has a new spatial index: QGIS may read overlapping features in another
+order than from the original data, so where features overlap the tiles can differ
+from the built-in tool's on the original data. "Original data" gives identical tiles.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from qgis.core import (
     QgsProcessingParameterNumber,
     QgsProcessingUtils,
     QgsProject,
+    QgsRectangle,
     QgsVectorLayer,
     QgsVectorLayerFeatureSource,
 )
@@ -45,7 +48,9 @@ from qgis.PyQt.QtCore import QCoreApplication
 from . import qgis_process
 from .builtin_alg import ConfigError, as_argument, find_xyz_gpkg_algorithm, load_defaults
 from .job_runner import JobsCanceled
-from .parallel import check_output, run_parallel
+from .local_copy import (LayerToCopy, copy_folder, copy_layer, copy_layers_needed, copy_source, drawn_area,
+                         layer_rect, point_project_to_copies)
+from .parallel import UNBOUNDED_RENDERERS, check_output, grid_for, run_parallel
 from .run_log import RunLog, fmt_duration
 from .scale_visibility import drawable_scale_ranges, symbol_reach
 from .tile_grid import Rect
@@ -74,6 +79,9 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
     METATILESIZE = "METATILESIZE"
     OUTPUT_DIR = "OUTPUT_DIR"
     METHODS = ["Built-in tool (one process)", "Parallel workers (several processes, empty areas skipped)"]
+    LAYER_DATA = "LAYER_DATA"
+    LAYER_DATA_OPTIONS = ["Local copy (each vector layer read once; workers never open the original data)",
+                          "Original data (every worker reads the layers' own data)"]
     OUTPUT_FILE = "OUTPUT_FILE"
     TILE_COUNT = "TILE_COUNT"
 
@@ -91,17 +99,20 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
 
     def shortHelpString(self) -> str:  # noqa: N802
         return self.tr(
-            "Runs the built-in 'Generate XYZ tiles (GeoPackage)' on a copy of the project, at normal priority. "
-            "The layers keep their own data, so the tiles are identical to the built-in tool's.\n\n"
+            "Runs the built-in 'Generate XYZ tiles (GeoPackage)' on a copy of the project, at normal priority.\n\n"
+            "Layer data: 'Local copy' reads every vector layer the tiles need once, in this QGIS, and the "
+            "rendering processes read that copy: databases are read once, and layers from plugins (e.g. "
+            "ST Geometry) work. Where features overlap, the tiles can differ from the built-in tool's on the "
+            "original data (another drawing order). 'Original data' gives tiles identical to the built-in "
+            "tool's, but every process reads the layers' own data.\n\n"
             "Tile generation method: 'Built-in tool' runs it once. 'Parallel workers' runs several copies "
             "at once, each on its own part of the map, and only where something can be drawn; the parts are "
-            "verified (no overlap, no gap) and merged into one GeoPackage. All workers read the layers' own "
-            "data at the same time.\n\n"
+            "verified (no overlap, no gap) and merged into one GeoPackage.\n\n"
             "Metatile size: tiles rendered together as one image. Larger (e.g. 16) is faster where the whole "
             "map has features; 8 or smaller skips more where features are scattered. Tiles near metatile edges "
             "depend on it, so do not merge outputs made with different sizes.\n\n"
-            "Temporary (memory) layers and unsaved edits cannot be read by the separate process: save them "
-            "first.\n\n"
+            "Unsaved edits are not read: save them first. Temporary (memory) layers work only with "
+            "'Local copy'.\n\n"
             "Fixed tile settings are in defaults.json in the plugin folder. Every run writes a new folder "
             f"'tiles_<date>_<time>' in the output directory with '{OUTPUT_NAME}' and '{LOG_NAME}' (the "
             "parameters, the settings and how long each step took).")
@@ -117,6 +128,8 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
             100, False, 1, 100))
         self.addParameter(QgsProcessingParameterEnum(
             self.METHOD, self.tr("Tile generation method"), [self.tr(m) for m in self.METHODS], defaultValue=0))
+        self.addParameter(QgsProcessingParameterEnum(
+            self.LAYER_DATA, self.tr("Layer data"), [self.tr(m) for m in self.LAYER_DATA_OPTIONS], defaultValue=0))
         meta = QgsProcessingParameterNumber(
             self.METATILESIZE, self.tr("Metatile size (tiles per side)"), Qgis.ProcessingNumberParameterType.Integer,
             8, False, 1, 20)
@@ -156,7 +169,12 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
         if not visible_layers:
             raise QgsProcessingException(self.tr("The project has no visible layers"))
         vectors = [lyr for lyr in visible_layers if isinstance(lyr, QgsVectorLayer)]
-        check_readable(visible_layers)
+        self.local_copy = self.parameterAsEnum(parameters, self.LAYER_DATA, context) == 0
+        to_copy = copy_layers_needed(vectors) if self.local_copy else []
+        copied = {lyr.id() for lyr in to_copy}
+        check_readable(visible_layers + [lyr for lyr in to_copy if lyr not in visible_layers],
+                       allow_memory=self.local_copy)
+        check_providers([lyr for lyr in visible_layers if lyr.id() not in copied])
         self.non_vector = len(vectors) != len(visible_layers)
 
         rect = self.parameterAsExtent(parameters, self.EXTENT, context, self.crs)
@@ -183,24 +201,43 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
             r = symbol_reach(lyr, dpi)
             self.reach = None if r is None or self.reach is None else \
                 (max(self.reach[0], r[0]), max(self.reach[1], r[1]))
-        self.layers = [(lyr.name(), QgsVectorLayerFeatureSource(lyr), lyr.renderer().type() if lyr.renderer() else "")
-                       for lyr in vectors]
+        kinds = {lyr.id(): lyr.renderer().type() if lyr.renderer() else "" for lyr in vectors}
+        self.vector_ids = [(lyr.id(), lyr.name(), kinds[lyr.id()]) for lyr in vectors]
+        self.layers = [] if self.local_copy else \
+            [(name, QgsVectorLayerFeatureSource(project.mapLayer(lid)), kind) for lid, name, kind in self.vector_ids]
         self.feature_estimate = sum(max(0, lyr.featureCount()) for lyr in vectors)
+        self.copies = [self._layer_to_copy(lyr, kinds.get(lyr.id()), dpi) for lyr in to_copy]
         self.layer_names = [lyr.name() + ("" if isinstance(lyr, QgsVectorLayer) else " (not vector)")
                             for lyr in visible_layers]
 
         self.temp = os.path.join(QgsProcessingUtils.tempFolder(context), f"qgis2rastertiles_{uuid.uuid4().hex[:8]}")
         os.makedirs(self.temp)
-        self.project_copy = os.path.join(self.temp, "project.qgz")
+        # a .qgs file, so the copied layers' data sources can be changed in it after copying
+        self.project_copy = os.path.join(self.temp, "project.qgs" if self.local_copy else "project.qgz")
         self.project_path = project.fileName()
         t = time.monotonic()
         write_project_copy(project, self.project_copy)  # step 1 (needs the live project)
         self.copy_seconds = time.monotonic() - t
         return True
 
+    def _layer_to_copy(self, lyr: QgsVectorLayer, kind: Optional[str], dpi: float) -> LayerToCopy:
+        """What the copy of a layer needs, read here in the main thread (the provider's
+        feature source is then read in the worker thread)."""
+        dp = lyr.dataProvider()
+        rect = None
+        if kind is not None and kind not in UNBOUNDED_RENDERERS:  # visible, drawn only near its features
+            grid = grid_for(self.xyz, self.defaults, self.crs.authid())
+            area = drawn_area(grid, self.extent_rect, self.zoom_min, symbol_reach(lyr, dpi))
+            if area is not None:
+                rect = layer_rect(QgsRectangle(area.xmin, area.ymin, area.xmax, area.ymax), self.crs, lyr.crs(),
+                                  self.transform_context)
+        return LayerToCopy(lyr.id(), lyr.name(), dp.featureSource(), dp.fields(), dp.wkbType(), lyr.crs(),
+                           dp.name(), max(0, dp.featureCount()), rect=rect)
+
     # -- worker thread ----------------------------------------------------------------
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
-        steps = QgsProcessingMultiStepFeedback(2, feedback)
+        self.n_steps = 3 if self.local_copy else 2
+        steps = QgsProcessingMultiStepFeedback(self.n_steps, feedback)
         run_dir = os.path.join(self.out_dir, "tiles_" + time.strftime("%Y%m%d_%H%M%S"))
         os.makedirs(run_dir, exist_ok=True)
         output = os.path.join(run_dir, OUTPUT_NAME)
@@ -229,6 +266,7 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
         log.file_only(f"  Zooms: {self.zoom_min}-{self.zoom_max}")
         log.file_only(f"  CPU usage limit: {self.cpu_percent}%")
         log.file_only(f"  Tile generation method: {self.METHODS[self.method]}")
+        log.file_only(f"  Layer data: {self.LAYER_DATA_OPTIONS[0 if self.local_copy else 1]}")
         log.file_only(f"  Metatile size: {self.defaults['METATILESIZE']}")
         log.file_only("Built-in tool settings (defaults.json)")
         for k, v in self.defaults.items():
@@ -240,11 +278,45 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
             log.file_only(f"  {k}: {v}")
         log.file_only("Visible layers (top to bottom): " + ", ".join(self.layer_names))
         log.file_only("")
-        log.line("[1/2] Copying the project...")
-        log.line(f"[1/2] Project copied, layers keep their own data ({fmt_duration(self.copy_seconds)})")
+        n = self.n_steps
+        log.line(f"[1/{n}] Copying the project...")
+        log.line(f"[1/{n}] Project copied ({fmt_duration(self.copy_seconds)})")
+
+    def _copy_data(self, feedback, steps, log: RunLog) -> bool:
+        """Step 2 with "Local copy": copy the layers, point the project copy at them, and let the
+        parallel scan read the copies. False when canceled."""
+        n = self.n_steps
+        log.start(f"[2/{n}] Copying the data of {len(self.copies)} vector layer(s), each read once...")
+        folder = copy_folder(self.temp)
+        total_all = sum(c.feature_count for c in self.copies) or 1
+        done, written_all = 0, 0
+        for k, item in enumerate(self.copies):
+            item.path = os.path.join(folder, f"layer{k + 1}.gpkg")
+            t = time.monotonic()
+            written = copy_layer(item, item.path, self.transform_context, feedback.isCanceled,
+                                 lambda w, base=done: steps.setProgress(min(100.0, 100.0 * (base + w) / total_all)))
+            if feedback.isCanceled():
+                return False
+            done += item.feature_count
+            written_all += written
+            log.line(f"   '{item.name}' ({item.provider}): {written} features"
+                     + ("" if item.rect is None else " in the area of the tiles")
+                     + f" ({fmt_duration(time.monotonic() - t)})")
+        paths = {c.layer_id: c.path for c in self.copies}
+        point_project_to_copies(self.project_copy, paths)
+        self.layers = [(name, QgsVectorLayer(copy_source(paths[lid]), name, "ogr"), kind)
+                       for lid, name, kind in self.vector_ids]
+        self.feature_estimate = sum(max(0, lyr.featureCount()) for _, lyr, _ in self.layers)
+        log.done(f"[2/{n}] Layer data copied: {written_all} features; the workers read only these copies")
+        return True
 
     def _run(self, feedback, steps, log: RunLog, output: str) -> Dict[str, Any]:
-        steps.setCurrentStep(1)
+        n = self.n_steps
+        if self.local_copy:
+            steps.setCurrentStep(1)
+            if not self._copy_data(feedback, steps, log):
+                return {}
+        steps.setCurrentStep(n - 1)
         base = [qgis_process.find_qgis_process(self.prefix)] + qgis_process.profile_arguments(self.settings_dir)
         base += ["run", self.xyz.id(), f"--PROJECT_PATH={self.project_copy}"]
         if self.ellipsoid and self.ellipsoid.upper() != "NONE":
@@ -256,7 +328,7 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
             return base + [f"--EXTENT={ext}", f"--ZOOM_MIN={zmin}", f"--ZOOM_MAX={zmax}", f"--OUTPUT_FILE={out}"] + fixed
 
         how = "one process" if self.method == 0 else "parallel workers"
-        log.start(f"[2/2] Starting {self.xyz.displayName()}: zooms {self.zoom_min}-{self.zoom_max}, {how}...")
+        log.start(f"[{n}/{n}] Starting {self.xyz.displayName()}: zooms {self.zoom_min}-{self.zoom_max}, {how}...")
         try:
             if self.method == 0:
                 qgis_process.run(make_args(self.extent_rect, self.zoom_min, self.zoom_max, output),
@@ -283,16 +355,22 @@ class XyzTilesAlgorithm(QgsProcessingAlgorithm):
         con = sqlite3.connect(output)
         tiles = con.execute("SELECT COUNT(*) FROM tiles").fetchone()[0]
         con.close()
-        log.done(f"[2/2] Generated {tiles} tiles; checked: the GeoPackage opens in GDAL")
-        shutil.rmtree(self.temp, ignore_errors=True)
+        log.done(f"[{n}/{n}] Generated {tiles} tiles; checked: the GeoPackage opens in GDAL")
+        if tiles == 0:  # keep the qgis_process logs: a layer may not have opened there
+            log.line(f"WARNING: no tile was drawn. If the layers have features in this extent, they did not "
+                     f"open in qgis_process (the separate process that renders the tiles); its log is kept in "
+                     f"{self.temp}")
+        else:
+            shutil.rmtree(self.temp, ignore_errors=True)
         return {self.OUTPUT_FILE: output, self.TILE_COUNT: tiles}
 
 
-def check_readable(layers) -> None:
+def check_readable(layers, allow_memory: bool = False) -> None:
     """The separate qgis_process reads the saved project: what only lives in this QGIS
-    session (temporary layers, unsaved edits) would be missing from its tiles."""
+    session (temporary layers, unsaved edits) would be missing from its tiles. Temporary
+    layers are fine when they are copied (``allow_memory``); unsaved edits are never copied."""
     for lyr in layers:
-        if lyr.providerType() == "memory":
+        if lyr.providerType() == "memory" and not allow_memory:
             raise QgsProcessingException(
                 f"'{lyr.name()}' is a temporary layer: save it to a file first (the tiles are rendered in a "
                 f"separate process, which cannot read it)")
@@ -300,6 +378,54 @@ def check_readable(layers) -> None:
             raise QgsProcessingException(
                 f"'{lyr.name()}' has unsaved edits: save them first (the tiles are rendered in a separate "
                 f"process, which reads the saved data)")
+
+
+def python_provider_package(layer) -> Optional[str]:
+    """Top-level Python package of the layer's data provider when the provider is written in
+    Python (a plugin, e.g. ``st_geometry_provider``); None for QGIS's own providers."""
+    dp = layer.dataProvider()
+    if dp is None:
+        return None
+    root = (type(dp).__module__ or "").split(".")[0]
+    return None if root in ("", "qgis", "builtins") else root
+
+
+def qgis_process_starts(package: str) -> Optional[str]:
+    """None if qgis_process starts this plugin (and with it its data provider), else why not.
+
+    qgis_process starts only plugins with hasProcessingProvider=yes in metadata.txt, and only
+    through their initProcessing() (qgis.utils.startProcessingPlugin); initGui() never runs.
+    """
+    from qgis import utils
+    if package not in utils.available_plugins:
+        return "it is not a QGIS plugin, so qgis_process does not load it"
+    if utils.pluginMetadata(package, "hasProcessingProvider").strip().lower() not in ("yes", "true"):
+        return "its metadata.txt has no hasProcessingProvider=yes, so qgis_process does not start it"
+    instance = utils.plugins.get(package)
+    if instance is not None and not hasattr(instance, "initProcessing"):
+        return "it has no initProcessing() method, so qgis_process does not start it"
+    return None
+
+
+def check_providers(layers, starts=qgis_process_starts) -> None:
+    """Refuse layers whose data provider comes from a plugin that qgis_process does not start:
+    the separate process could not open them and their tiles would be empty."""
+    by_package: Dict[str, List[str]] = {}
+    for lyr in layers:
+        pkg = python_provider_package(lyr)
+        if pkg is not None:
+            by_package.setdefault(pkg, []).append(lyr.name())
+    problems = []
+    for pkg, names in by_package.items():
+        why = starts(pkg)
+        if why:
+            problems.append(f"{', '.join(repr(n) for n in names)}: read by '{pkg}', but {why}")
+    if problems:
+        raise QgsProcessingException(
+            "The tiles are rendered in a separate process (qgis_process), which could not open these layers "
+            "and would draw nothing for them:\n  " + "\n  ".join(problems) + "\nThe plugin needs "
+            "hasProcessingProvider=yes in its metadata.txt and an initProcessing() method that registers "
+            "its data provider. Until then use the built-in 'Generate XYZ tiles (GeoPackage)'.")
 
 
 def write_project_copy(project: QgsProject, path: str) -> None:

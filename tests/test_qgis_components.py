@@ -21,7 +21,63 @@ from qgis.core import (  # noqa: E402
     QgsVectorLayer,
 )
 
-from src.algorithm import check_readable, write_project_copy  # noqa: E402
+from src.algorithm import (  # noqa: E402
+    check_providers,
+    check_readable,
+    python_provider_package,
+    qgis_process_starts,
+    write_project_copy,
+)
+from qgis.core import (  # noqa: E402
+    QgsCoordinateReferenceSystem,
+    QgsFields,
+    QgsProviderMetadata,
+    QgsProviderRegistry,
+    QgsRectangle,
+    QgsVectorDataProvider,
+    QgsWkbTypes,
+)
+
+PY_PROVIDER = "q2rt_test_python_provider"
+
+
+class _PythonProvider(QgsVectorDataProvider):
+    """A data provider written in Python, as a plugin registers one (e.g. ST Geometry Provider)."""
+
+    def __init__(self, uri="", options=QgsVectorDataProvider.ProviderOptions(),
+                 flags=QgsVectorDataProvider.ReadFlags()):
+        super().__init__(uri, options, flags)
+
+    def name(self):
+        return PY_PROVIDER
+
+    def description(self):
+        return PY_PROVIDER
+
+    def isValid(self):  # noqa: N802
+        return True
+
+    def fields(self):
+        return QgsFields()
+
+    def wkbType(self):  # noqa: N802
+        return QgsWkbTypes.Type.Point if hasattr(QgsWkbTypes, "Type") else QgsWkbTypes.Point
+
+    def featureCount(self):  # noqa: N802
+        return 0
+
+    def crs(self):
+        return QgsCoordinateReferenceSystem("EPSG:4326")
+
+    def extent(self):
+        return QgsRectangle()
+
+
+_PY_METADATA = QgsProviderMetadata(PY_PROVIDER, PY_PROVIDER,
+                                   lambda uri, options, flags=QgsVectorDataProvider.ReadFlags():
+                                   _PythonProvider(uri, options, flags))
+QgsProviderRegistry.instance().registerProvider(_PY_METADATA)
+
 from src.builtin_alg import ConfigError, find_xyz_gpkg_algorithm, load_defaults  # noqa: E402
 from src.qgis_process import last_percent, profile_arguments  # noqa: E402
 
@@ -100,6 +156,18 @@ class ProjectCopy(unittest.TestCase):
                 check_readable([roads])
         finally:
             roads.rollBack()
+
+    def test_check_providers(self):
+        layers = list(self.project.mapLayers().values())
+        check_providers(layers, starts=lambda pkg: self.fail("QGIS's own providers need no plugin"))
+        self.assertTrue(all(python_provider_package(lyr) is None for lyr in layers))
+        lyr = QgsVectorLayer("x", "plugin layer", PY_PROVIDER)
+        self.assertTrue(lyr.isValid())
+        self.assertEqual(python_provider_package(lyr), __name__.split(".")[0])
+        check_providers([lyr], starts=lambda pkg: None)  # the plugin is started by qgis_process
+        with self.assertRaisesRegex(QgsProcessingException, "'plugin layer': read by .*hasProcessingProvider"):
+            check_providers([lyr], starts=lambda pkg: "no hasProcessingProvider=yes")
+        self.assertIn("not a QGIS plugin", qgis_process_starts("no_such_package_xyz"))
 
     def test_scan_reads_the_layer_as_the_renderer(self):
         from qgis.core import QgsCoordinateReferenceSystem, QgsVectorLayerFeatureSource
@@ -247,3 +315,126 @@ class QgisProcessHelpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CheckDrawn(unittest.TestCase):
+    """Parallel workers: empty parts where the scan found features are an error, not an empty result."""
+
+    def part(self, d, name, rows):
+        import sqlite3
+        path = os.path.join(d, name + ".gpkg")
+        con = sqlite3.connect(path)
+        con.execute("CREATE TABLE tiles (zoom_level INT, tile_column INT, tile_row INT, tile_data BLOB)")
+        con.executemany("INSERT INTO tiles VALUES (?, ?, ?, x'00')", rows)
+        con.commit()
+        con.close()
+        return path
+
+    def test_check_drawn(self):
+        from src.parallel import check_drawn
+        from src.partition import Job, PlanError
+        from src.tile_grid import Rect
+        r = Rect(0, 0, 1, 1)
+        with tempfile.TemporaryDirectory() as d:
+            out = {"a": self.part(d, "a", []), "b": self.part(d, "b", [])}
+            with_features = [Job("a", 16, 16, r, 1, 500, 1.0), Job("b", 16, 16, r, 1, 0, 1.0)]
+            with self.assertRaisesRegex(PlanError, "the workers drew nothing.*500 features"):
+                check_drawn(with_features, out, d)
+            check_drawn([Job("a", 16, 16, r, 1, 0, 1.0), Job("b", 16, 16, r, 1, 0, 1.0)], out, d)  # nothing to draw
+            out["b"] = self.part(d, "b2", [(16, 1, 1)])
+            check_drawn(with_features, out, d)  # one tile is enough
+
+
+class LocalCopy(unittest.TestCase):
+    """Layer data "Local copy": features, filter, ids, fields; the project copy points at the copies."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.project = QgsProject()
+        assert cls.project.read(build_test_project(os.path.join(cls.tmp.name, "src")))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.project.clear()
+        cls.tmp.cleanup()
+
+    def item(self, lyr, rect=None):
+        from src.local_copy import LayerToCopy
+        dp = lyr.dataProvider()
+        return LayerToCopy(lyr.id(), lyr.name(), dp.featureSource(), dp.fields(), dp.wkbType(), lyr.crs(),
+                           dp.name(), dp.featureCount(), rect=rect)
+
+    def copy(self, lyr, name, rect=None):
+        from qgis.core import QgsCoordinateTransformContext
+        from src.local_copy import copy_layer, copy_source
+        path = os.path.join(self.tmp.name, name + ".gpkg")
+        n = copy_layer(self.item(lyr, rect), path, QgsCoordinateTransformContext(), lambda: False, lambda w: None)
+        return n, QgsVectorLayer(copy_source(path), name, "ogr")
+
+    def test_filtered_gpkg_layer(self):
+        poi = self.project.mapLayersByName("poi")[0]  # GeoPackage, filter "id % 7 <> 0"
+        n, c = self.copy(poi, "poi")
+        self.assertEqual(n, 342)
+        self.assertEqual(c.featureCount(), 342)
+        self.assertEqual(c.crs(), poi.crs())
+        self.assertEqual({f.id() for f in c.getFeatures()}, {f.id() for f in poi.getFeatures()})
+        self.assertEqual([f.name() for f in c.fields()], [f.name() for f in poi.dataProvider().fields()])
+        a = {f.id(): (f.attributes(), f.geometry().asWkb()) for f in poi.dataProvider().getFeatures()}
+        for f in c.getFeatures():
+            self.assertEqual((f.attributes(), f.geometry().asWkb()), a[f.id()])
+
+    def test_ids_kept_without_fid_field(self):
+        from qgis.core import QgsFeature, QgsGeometry, QgsPointXY
+        m = QgsVectorLayer("Point?crs=EPSG:2039&field=FID:integer&field=name:string", "m", "memory")
+        fs = []
+        for i in range(1, 7):
+            f = QgsFeature(m.fields())
+            f.setAttributes([100 + i, f"n{i}"])
+            f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(i, i)))
+            fs.append(f)
+        m.dataProvider().addFeatures(fs)
+        m.dataProvider().deleteFeatures([2, 5])
+        n, c = self.copy(m, "mem")
+        self.assertEqual(n, 4)
+        self.assertEqual(sorted(f.id() for f in c.getFeatures()), [1, 3, 4, 6])  # the ids, not 1..4
+        self.assertEqual([f.name() for f in c.fields()], ["fid_1", "FID", "name"])  # FID is a field of its own
+        self.assertEqual(sorted(f["FID"] for f in c.getFeatures()), [101, 103, 104, 106])
+
+    def test_rect(self):
+        from qgis.core import QgsRectangle
+        poi = self.project.mapLayersByName("poi")[0]
+        e = poi.extent()
+        half = QgsRectangle(e.xMinimum(), e.yMinimum(), e.center().x(), e.yMaximum())
+        n, c = self.copy(poi, "poi_half", half)
+        self.assertTrue(0 < n < 342)
+        self.assertTrue(all(half.intersects(f.geometry().boundingBox()) for f in c.getFeatures()))
+
+    def test_project_points_at_copies(self):
+        from src.local_copy import copy_layers_needed, point_project_to_copies
+        qgs = os.path.join(self.tmp.name, "copy.qgs")
+        write_project_copy(self.project, qgs)
+        visible = [lyr for lyr in self.project.layerTreeRoot().layerOrder()
+                   if self.project.layerTreeRoot().findLayer(lyr.id()).isVisible()]
+        layers = copy_layers_needed(visible)
+        paths = {}
+        for lyr in layers:
+            n, c = self.copy(lyr, "p_" + lyr.name())
+            paths[lyr.id()] = c.source().split("|")[0]
+        self.assertEqual(point_project_to_copies(qgs, paths), len(layers))
+        p = QgsProject()
+        self.assertTrue(p.read(qgs))
+        for lyr in layers:
+            c = p.mapLayer(lyr.id())
+            self.assertTrue(c.isValid(), lyr.name())
+            self.assertEqual(c.providerType(), "ogr")
+            self.assertTrue(c.source().startswith(paths[lyr.id()]))
+            self.assertEqual(c.subsetString(), "")  # applied while copying
+            self.assertEqual(c.renderer().type(), lyr.renderer().type())
+            self.assertEqual(c.labelsEnabled(), lyr.labelsEnabled())
+            self.assertEqual(c.featureCount(), lyr.featureCount())
+            self.assertEqual([f.name() for f in c.fields()], [f.name() for f in lyr.fields()])  # virtual fields too
+        hidden = self.project.mapLayersByName("hidden")[0]
+        self.assertNotIn(hidden.id(), paths)  # not drawn: not copied
+        self.assertEqual(p.mapLayer(hidden.id()).source(), hidden.source())
+        p.clear()

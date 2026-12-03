@@ -101,6 +101,7 @@ def main() -> int:
     ap.add_argument("--metatile", type=int, default=8, help="METATILESIZE for both runs")
     ap.add_argument("--project", help="use this existing project (read only) instead of the test project")
     ap.add_argument("--same-names", action="store_true", help="give all test layers the name 'roads' (any case)")
+    ap.add_argument("--layer-data", type=int, default=0, help="0 = local copy, 1 = original data")
     ap.add_argument("--rules-visible-from", type=float, default=0, help="rules/labels visible only below this scale")
     a = ap.parse_args()
     shutil.rmtree(a.out, ignore_errors=True)
@@ -172,7 +173,7 @@ def main() -> int:
     print(f"[plugin] zooms {a.zmin}-{a.zmax} ...", flush=True)
     t0 = time.monotonic()
     res, ok = reg.algorithmById("qgis2rastertiles:xyztilesgpkg").run(
-        {"EXTENT": extent, "ZOOM_MIN": a.zmin, "ZOOM_MAX": a.zmax, "CPU_PERCENT": 100, "METHOD": a.method, "METATILESIZE": a.metatile,
+        {"EXTENT": extent, "ZOOM_MIN": a.zmin, "ZOOM_MAX": a.zmax, "CPU_PERCENT": 100, "METHOD": a.method, "METATILESIZE": a.metatile, "LAYER_DATA": a.layer_data,
          "OUTPUT_DIR": os.path.join(a.out, "plugin")}, ctx, Fb())
     t_plugin = time.monotonic() - t0
     stop.set()

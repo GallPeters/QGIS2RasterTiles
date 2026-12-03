@@ -174,6 +174,7 @@ def run_parallel(*, xyz, defaults: Dict[str, Any], crs_authid: str, extent: Rect
          + (f", average CPU {cpu:.0f}%" if cpu is not None else ""))
 
     verify_parts(plan.jobs, outputs)
+    check_drawn(plan.jobs, outputs, logs)
     order = [j.job_id for j in plan.jobs if j.tile_range is None and not j.expect_empty] + \
             [j.job_id for j in plan.jobs if j.tile_range is not None] + \
             [j.job_id for j in plan.jobs if j.expect_empty]
@@ -245,6 +246,31 @@ def _empty_block(occ: Optional[Occupancy], size: int = 16):
                 if not any((i, j) in zo.cells for i in range(i0, i0 + k) for j in range(j0, j0 + k)):
                     return g.tile_span(i0, i0 + k - 1, j0, j0 + k - 1), k * k
     return None
+
+
+def check_drawn(jobs: List[Job], outputs: Dict[str, str], log_dir: str) -> None:
+    """Some tile must be drawn where the scan found features.
+
+    The scan reads the layers in this QGIS session; the workers read them in qgis_process.
+    When a layer opens here but not there (a data provider from a plugin that qgis_process
+    does not start, a database password typed in this session only) every worker draws
+    nothing and still succeeds: without this check the run would end with an empty file.
+    """
+    features = sum(j.features for j in jobs)
+    if features == 0:
+        return
+    for j in jobs:
+        con = sqlite3.connect(f"file:{outputs[j.job_id]}?mode=ro", uri=True)
+        try:
+            if con.execute("SELECT 1 FROM tiles LIMIT 1").fetchone() is not None:
+                return
+        finally:
+            con.close()
+    raise PlanError(
+        f"the workers drew nothing: all {len(jobs)} parts are empty, although {features} features were "
+        f"found in the area. The layers open in this QGIS but probably not in qgis_process (the separate "
+        f"process that renders the tiles): a layer read by a plugin that qgis_process does not start, or a "
+        f"database password that is not saved (typed in this session only). Worker logs: {log_dir}")
 
 
 def check_output(path: str, zmin: int, zmax: int) -> None:
